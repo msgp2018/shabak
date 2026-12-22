@@ -8,6 +8,7 @@ import com.example.R
 import com.example.audio.PttAudioEngine
 import com.example.audio.TacticalTonePlayer
 import com.example.data.ServerPreferences
+import com.example.network.MemberStatus
 import com.example.network.RadioSocketClient
 import com.example.network.RadioSocketEvent
 import com.example.network.UserRole
@@ -23,7 +24,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
   private val appContext = application.applicationContext
   private val serverPrefs = ServerPreferences(appContext)
   private val deviceId = serverPrefs.getDeviceId()
-  private val tonePlayer = TacticalTonePlayer()
+  private val tonePlayer = TacticalTonePlayer(appContext)
 
   private val _uiState = MutableStateFlow(
     RadioUiState(serverUrl = serverPrefs.getServerUrl())
@@ -33,6 +34,11 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
   private var sessionCode: String? = null
   private var txTimerJob: Job? = null
   private var authTimeoutJob: Job? = null
+  private var authRetryCount: Int = 0
+  private var pendingRetryJob: Job? = null
+  private var autoReconnectJob: Job? = null
+  private var reconnectAttemptCount: Int = 0
+  private var isAppInForeground: Boolean = true
 
   private val activeRemoteIds = mutableSetOf<Int>()
 
@@ -83,6 +89,24 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  fun onNewAdminCodeInputChanged(input: String) {
+    val digitsOnly = input.filter { it.isDigit() }.take(12)
+    _uiState.update {
+      it.copy(
+        newAdminCodeInput = digitsOnly,
+        adminCodeMessage = null,
+        adminCodeMessageIsError = false,
+      )
+    }
+  }
+
+  fun preWarmServer() {
+    val url = _uiState.value.serverUrl.trim()
+    if (ServerPreferences.isValidWsUrl(url)) {
+      socketClient.preWarmServer(url)
+    }
+  }
+
   fun submitLogin() {
     val state = _uiState.value
     if (state.isAuthenticating) return
@@ -102,6 +126,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     sessionCode = code
+    authRetryCount = 0
+    pendingRetryJob?.cancel()
     _uiState.update {
       it.copy(
         isAuthenticating = true,
@@ -121,15 +147,32 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
       logoutToLogin()
       return
     }
+    autoReconnectJob?.cancel()
+    reconnectAttemptCount = (reconnectAttemptCount + 1).coerceAtLeast(1)
     _uiState.update {
       it.copy(
         connectionStatus = ConnectionStatus.CONNECTING,
+        isAutoReconnecting = true,
+        reconnectAttempt = reconnectAttemptCount,
         radioErrorBanner = null,
         adminMessage = null,
       )
     }
-    startAuthTimeout()
+    startSessionReconnectTimeout()
     socketClient.connectAndAuth(url, code, deviceId)
+  }
+
+  fun onAppResumed() {
+    isAppInForeground = true
+    val state = _uiState.value
+    if (
+      (state.screen == AppScreen.Radio || state.screen == AppScreen.Admin) &&
+      state.connectionStatus == ConnectionStatus.DISCONNECTED &&
+      !sessionCode.isNullOrEmpty()
+    ) {
+      reconnectAttemptCount = 0
+      startAutoReconnect(immediate = true)
+    }
   }
 
   fun startTransmitting() {
@@ -141,11 +184,10 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
     if (state.isTransmitting) return
 
-    val started = audioEngine.startRecording()
-    if (!started) return
-
+    // Signal server and play chirp/vibration INSTANTLY before blocking on AudioRecord startup
     socketClient.sendTxStart()
     tonePlayer.playTxStart()
+    tonePlayer.vibrateTxStart()
 
     val startedAt = SystemClock.elapsedRealtime()
     _uiState.update {
@@ -155,6 +197,13 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         radioErrorBanner = null,
         micPermissionMissing = false,
       )
+    }
+
+    val started = audioEngine.startRecording()
+    if (!started) {
+      socketClient.sendTxStop()
+      _uiState.update { it.copy(isTransmitting = false, txElapsedMs = 0L) }
+      return
     }
 
     txTimerJob?.cancel()
@@ -177,6 +226,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
       socketClient.sendTxStop()
       if (playTone) {
         tonePlayer.playTxStop()
+        tonePlayer.vibrateTxStop()
       }
     }
 
@@ -244,7 +294,53 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  fun saveNewAdminCode() {
+    val state = _uiState.value
+    if (state.screen != AppScreen.Admin || state.isSavingAdminCode) return
+
+    if (state.connectionStatus != ConnectionStatus.CONNECTED) {
+      _uiState.update {
+        it.copy(
+          adminCodeMessage = appContext.getString(R.string.admin_error_disconnected),
+          adminCodeMessageIsError = true,
+        )
+      }
+      return
+    }
+
+    val newCode = state.newAdminCodeInput.trim()
+    if (!USER_CODE_REGEX.matches(newCode)) {
+      _uiState.update {
+        it.copy(
+          adminCodeMessage = appContext.getString(R.string.admin_error_invalid_format),
+          adminCodeMessageIsError = true,
+        )
+      }
+      return
+    }
+
+    _uiState.update {
+      it.copy(
+        isSavingAdminCode = true,
+        adminCodeMessage = null,
+        adminCodeMessageIsError = false,
+      )
+    }
+
+    val sent = socketClient.sendUpdateAdminCode(newCode)
+    if (!sent) {
+      _uiState.update {
+        it.copy(
+          isSavingAdminCode = false,
+          adminCodeMessage = appContext.getString(R.string.admin_error_disconnected),
+          adminCodeMessageIsError = true,
+        )
+      }
+    }
+  }
+
   fun onAppBackgrounded() {
+    isAppInForeground = false
     val state = _uiState.value
     if (state.screen == AppScreen.Login && !state.isAuthenticating) {
       return
@@ -253,6 +349,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     val wasConnectedOrConnecting = state.connectionStatus != ConnectionStatus.DISCONNECTED
     stopTransmitting(playTone = false)
     authTimeoutJob?.cancel()
+    pendingRetryJob?.cancel()
+    autoReconnectJob?.cancel()
+    reconnectAttemptCount = 0
     activeRemoteIds.clear()
     audioEngine.stopAll()
     socketClient.disconnect(intentional = true, sendLogoutFrame = true)
@@ -265,6 +364,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
       it.copy(
         connectionStatus = ConnectionStatus.DISCONNECTED,
         isAuthenticating = false,
+        isAutoReconnecting = false,
+        reconnectAttempt = 0,
         isSavingCode = false,
         activeRxSpeakers = 0,
         serverTalkingCount = 0,
@@ -276,6 +377,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
   fun logoutToLogin() {
     stopTransmitting(playTone = false)
     authTimeoutJob?.cancel()
+    pendingRetryJob?.cancel()
+    autoReconnectJob?.cancel()
+    reconnectAttemptCount = 0
     activeRemoteIds.clear()
     audioEngine.stopAll()
     socketClient.disconnect(intentional = true, sendLogoutFrame = true)
@@ -304,6 +408,71 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  private fun startSessionReconnectTimeout() {
+    authTimeoutJob?.cancel()
+    authTimeoutJob = viewModelScope.launch {
+      delay(RECONNECT_ATTEMPT_TIMEOUT_MS)
+      val state = _uiState.value
+      if (
+        (state.screen == AppScreen.Radio || state.screen == AppScreen.Admin) &&
+        state.connectionStatus == ConnectionStatus.CONNECTING &&
+        isAppInForeground &&
+        !sessionCode.isNullOrEmpty()
+      ) {
+        socketClient.disconnect(intentional = true, sendLogoutFrame = false)
+        startAutoReconnect(immediate = false)
+      }
+    }
+  }
+
+  private fun startAutoReconnect(immediate: Boolean) {
+    val code = sessionCode ?: return
+    val url = _uiState.value.serverUrl.trim()
+    if (!isAppInForeground || !ServerPreferences.isValidWsUrl(url)) return
+
+    autoReconnectJob?.cancel()
+    autoReconnectJob = viewModelScope.launch {
+      val nextAttempt = reconnectAttemptCount + 1
+      val delayMs = if (immediate) {
+        0L
+      } else {
+        when (nextAttempt) {
+          1 -> 1_200L
+          2 -> 2_000L
+          3 -> 3_000L
+          4 -> 4_000L
+          else -> 5_000L
+        }
+      }
+
+      _uiState.update {
+        it.copy(
+          connectionStatus = ConnectionStatus.CONNECTING,
+          isAutoReconnecting = true,
+          reconnectAttempt = nextAttempt,
+        )
+      }
+
+      if (delayMs > 0L) {
+        delay(delayMs)
+      }
+
+      val state = _uiState.value
+      if (
+        !isAppInForeground ||
+        sessionCode == null ||
+        (state.screen != AppScreen.Radio && state.screen != AppScreen.Admin) ||
+        state.connectionStatus == ConnectionStatus.CONNECTED
+      ) {
+        return@launch
+      }
+
+      reconnectAttemptCount = nextAttempt
+      startSessionReconnectTimeout()
+      socketClient.connectAndAuth(url, code, deviceId)
+    }
+  }
+
   private fun handleSocketEvent(event: RadioSocketEvent) {
     // CRITICAL: Audio packets go straight to the lock-free playback queue on the socket
     // reader thread so incoming speech never waits on Compose / main-thread frames.
@@ -323,6 +492,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
       when (event) {
         is RadioSocketEvent.Authenticated -> {
           authTimeoutJob?.cancel()
+          autoReconnectJob?.cancel()
+          pendingRetryJob?.cancel()
+          reconnectAttemptCount = 0
           activeRemoteIds.clear()
           val targetScreen = if (event.role == UserRole.ADMIN) {
             audioEngine.stopAll()
@@ -336,8 +508,12 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
               screen = targetScreen,
               connectionStatus = ConnectionStatus.CONNECTED,
+              selfClientId = event.clientId,
               onlineCount = event.onlineCount,
               serverTalkingCount = 0,
+              members = event.members,
+              isAutoReconnecting = false,
+              reconnectAttempt = 0,
               isAuthenticating = false,
               loginError = null,
               radioErrorBanner = null,
@@ -348,6 +524,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
         is RadioSocketEvent.AuthFailed -> {
           authTimeoutJob?.cancel()
+          autoReconnectJob?.cancel()
+          pendingRetryJob?.cancel()
+          reconnectAttemptCount = 0
           sessionCode = null
           activeRemoteIds.clear()
           audioEngine.stopAll()
@@ -356,7 +535,10 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
               screen = AppScreen.Login,
               isAuthenticating = false,
+              isAutoReconnecting = false,
+              reconnectAttempt = 0,
               connectionStatus = ConnectionStatus.DISCONNECTED,
+              members = emptyList(),
               loginError = event.message,
             )
           }
@@ -365,6 +547,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
         is RadioSocketEvent.ForceLoggedOut -> {
           authTimeoutJob?.cancel()
+          autoReconnectJob?.cancel()
+          pendingRetryJob?.cancel()
+          reconnectAttemptCount = 0
           sessionCode = null
           stopTransmitting(playTone = false)
           activeRemoteIds.clear()
@@ -385,6 +570,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
               onlineCount = event.onlineCount,
               serverTalkingCount = event.talkingCount,
+              members = event.members,
             )
           }
         }
@@ -392,8 +578,18 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         is RadioSocketEvent.SenderStarted -> {
           if (_uiState.value.screen == AppScreen.Radio) {
             val isNew = activeRemoteIds.add(event.senderId)
-            if (isNew && !_uiState.value.isSpeakerMuted) {
-              tonePlayer.playRxStart()
+            if (isNew) {
+              tonePlayer.vibrateRxStart()
+              if (!_uiState.value.isSpeakerMuted) {
+                tonePlayer.playRxStart()
+              }
+            }
+            _uiState.update { state ->
+              state.copy(
+                members = state.members.map { m ->
+                  if (m.id == event.senderId) m.copy(status = MemberStatus.TALKING) else m
+                }
+              )
             }
           }
         }
@@ -401,6 +597,17 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         is RadioSocketEvent.SenderStopped -> {
           activeRemoteIds.remove(event.senderId)
           audioEngine.removeSender(event.senderId)
+          _uiState.update { state ->
+            state.copy(
+              members = state.members.map { m ->
+                if (m.id == event.senderId && m.status == MemberStatus.TALKING) {
+                  m.copy(status = MemberStatus.ONLINE)
+                } else {
+                  m
+                }
+              }
+            )
+          }
         }
 
         is RadioSocketEvent.UserCodeUpdated -> {
@@ -419,18 +626,59 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
           }
         }
 
+        is RadioSocketEvent.AdminCodeUpdated -> {
+          if (event.ok && event.newCode.isNotBlank()) {
+            sessionCode = event.newCode
+          }
+          _uiState.update {
+            it.copy(
+              isSavingAdminCode = false,
+              newAdminCodeInput = if (event.ok) "" else it.newAdminCodeInput,
+              adminCodeMessage = event.message,
+              adminCodeMessageIsError = !event.ok,
+            )
+          }
+          if (event.ok) {
+            tonePlayer.playConfirm()
+          } else {
+            tonePlayer.playDisconnectError()
+          }
+        }
+
         is RadioSocketEvent.Disconnected -> {
           authTimeoutJob?.cancel()
           val current = _uiState.value
+
+          // Auto-retry once on transient handshake failure while logging in (handles wake-up smoothly)
+          if (current.screen == AppScreen.Login &&
+            current.isAuthenticating &&
+            event.unexpected &&
+            authRetryCount < 1
+          ) {
+            val code = sessionCode
+            val url = current.serverUrl.trim()
+            if (!code.isNullOrEmpty() && ServerPreferences.isValidWsUrl(url)) {
+              authRetryCount++
+              pendingRetryJob?.cancel()
+              pendingRetryJob = viewModelScope.launch {
+                delay(900L)
+                if (_uiState.value.isAuthenticating && _uiState.value.screen == AppScreen.Login) {
+                  startAuthTimeout()
+                  socketClient.connectAndAuth(url, code, deviceId)
+                }
+              }
+              return@launch
+            }
+          }
+
           stopTransmitting(playTone = false)
           activeRemoteIds.clear()
           audioEngine.stopAll()
 
-          if (event.unexpected) {
-            tonePlayer.playDisconnectError()
-          }
-
           if (current.screen == AppScreen.Login) {
+            if (event.unexpected) {
+              tonePlayer.playDisconnectError()
+            }
             _uiState.update {
               it.copy(
                 isAuthenticating = false,
@@ -443,14 +691,35 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
               )
             }
           } else {
+            val shouldKeepRetrying = event.unexpected && isAppInForeground && !sessionCode.isNullOrEmpty()
+            // Sound the disconnect alert once on the initial drop, not on every retry attempt
+            if (event.unexpected && !current.isAutoReconnecting) {
+              tonePlayer.playDisconnectError()
+            }
+
             _uiState.update {
               it.copy(
-                connectionStatus = ConnectionStatus.DISCONNECTED,
+                connectionStatus = if (shouldKeepRetrying) {
+                  ConnectionStatus.CONNECTING
+                } else {
+                  ConnectionStatus.DISCONNECTED
+                },
                 isSavingCode = false,
                 activeRxSpeakers = 0,
                 serverTalkingCount = 0,
                 rxAudioLevel = 0f,
+                members = it.members.map { m ->
+                  if (m.status == MemberStatus.ONLINE || m.status == MemberStatus.TALKING) {
+                    m.copy(status = MemberStatus.RECONNECTING)
+                  } else {
+                    m
+                  }
+                },
               )
+            }
+
+            if (shouldKeepRetrying) {
+              startAutoReconnect(immediate = false)
             }
           }
         }
@@ -462,6 +731,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
   override fun onCleared() {
     authTimeoutJob?.cancel()
+    pendingRetryJob?.cancel()
+    autoReconnectJob?.cancel()
     txTimerJob?.cancel()
     audioEngine.stopAll()
     socketClient.shutdown()
@@ -470,7 +741,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   companion object {
-    private const val AUTH_TIMEOUT_MS = 28_000L // Generous for Render free-tier cold start
+    private const val AUTH_TIMEOUT_MS = 45_000L // Generous for Render free-tier wake-up
+    private const val RECONNECT_ATTEMPT_TIMEOUT_MS = 18_000L
     private val USER_CODE_REGEX = Regex("^\\d{4,12}$")
   }
 }

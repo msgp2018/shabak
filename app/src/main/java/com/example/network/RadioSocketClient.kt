@@ -1,6 +1,8 @@
 package com.example.network
 
 import android.util.Log
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -9,24 +11,44 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 enum class UserRole {
   USER,
   ADMIN,
 }
 
+enum class MemberStatus {
+  TALKING,
+  ONLINE,
+  RECONNECTING,
+  OFFLINE,
+}
+
+data class RoomMember(
+  val id: Int,
+  val label: String,
+  val status: MemberStatus,
+)
+
 sealed interface RadioSocketEvent {
   data class Authenticated(
     val role: UserRole,
     val clientId: Int,
     val onlineCount: Int,
+    val members: List<RoomMember>,
   ) : RadioSocketEvent
 
   data class AuthFailed(val message: String) : RadioSocketEvent
   data class ForceLoggedOut(val message: String) : RadioSocketEvent
-  data class RoomStateUpdated(val onlineCount: Int, val talkingCount: Int) : RadioSocketEvent
+  data class RoomStateUpdated(
+    val onlineCount: Int,
+    val talkingCount: Int,
+    val members: List<RoomMember>,
+  ) : RadioSocketEvent
   data class AudioFrameReceived(
     val senderId: Int,
     val bytes: ByteArray,
@@ -36,6 +58,7 @@ sealed interface RadioSocketEvent {
   data class SenderStarted(val senderId: Int) : RadioSocketEvent
   data class SenderStopped(val senderId: Int) : RadioSocketEvent
   data class UserCodeUpdated(val ok: Boolean, val message: String) : RadioSocketEvent
+  data class AdminCodeUpdated(val ok: Boolean, val newCode: String, val message: String) : RadioSocketEvent
   data class Disconnected(val unexpected: Boolean, val reason: String) : RadioSocketEvent
 }
 
@@ -43,18 +66,49 @@ class RadioSocketClient(
   private val onEvent: (RadioSocketEvent) -> Unit,
 ) {
   private val client = OkHttpClient.Builder()
-    .connectTimeout(12, TimeUnit.SECONDS)
+    .connectTimeout(25, TimeUnit.SECONDS)
     .readTimeout(0, TimeUnit.MILLISECONDS)
-    .pingInterval(8, TimeUnit.SECONDS)
-    .retryOnConnectionFailure(false)
+    .writeTimeout(15, TimeUnit.SECONDS)
+    .pingInterval(12, TimeUnit.SECONDS)
+    .retryOnConnectionFailure(true)
     .build()
 
   @Volatile private var webSocket: WebSocket? = null
   private val closedIntentionally = AtomicBoolean(false)
   private val forceLogoutHandled = AtomicBoolean(false)
+  private val generationCounter = AtomicLong(0L)
+
+  /**
+   * Fires a lightweight HTTP /health ping to wake Render and warm TLS/DNS while the user
+   * types their passcode so login connects almost instantaneously.
+   */
+  fun preWarmServer(wsServerUrl: String) {
+    val httpUrl = wsServerUrl.trim()
+      .replaceFirst(Regex("^wss://", RegexOption.IGNORE_CASE), "https://")
+      .replaceFirst(Regex("^ws://", RegexOption.IGNORE_CASE), "http://")
+      .trimEnd('/') + "/health"
+
+    val request = try {
+      Request.Builder().url(httpUrl).get().build()
+    } catch (_: Exception) {
+      return
+    }
+
+    client.newCall(request).enqueue(object : Callback {
+      override fun onFailure(call: Call, e: IOException) {
+        Log.d(TAG, "Pre-warm skipped: ${e.message}")
+      }
+
+      override fun onResponse(call: Call, response: Response) {
+        response.close()
+        Log.d(TAG, "Server pre-warmed (HTTP ${response.code})")
+      }
+    })
+  }
 
   fun connectAndAuth(serverUrl: String, code: String, deviceId: String) {
-    disconnect(intentional = true, sendLogoutFrame = false)
+    val myGen = generationCounter.incrementAndGet()
+    disconnectInternal(intentional = true, sendLogoutFrame = false)
     closedIntentionally.set(false)
     forceLogoutHandled.set(false)
 
@@ -65,10 +119,11 @@ class RadioSocketClient(
       return
     }
 
-    webSocket = client.newWebSocket(
+    val newSocket = client.newWebSocket(
       request,
       object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
+          if (myGen != generationCounter.get()) return
           val authPayload = JSONObject()
             .put("type", "auth")
             .put("code", code)
@@ -78,10 +133,12 @@ class RadioSocketClient(
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+          if (myGen != generationCounter.get()) return
           handleControlMessage(text)
         }
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+          if (myGen != generationCounter.get()) return
           val raw = bytes.toByteArray()
           if (raw.size <= HEADER_BYTES || (raw.size - HEADER_BYTES) % 2 != 0) {
             return
@@ -106,6 +163,7 @@ class RadioSocketClient(
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+          if (myGen != generationCounter.get()) return
           if (this@RadioSocketClient.webSocket === webSocket) {
             this@RadioSocketClient.webSocket = null
           }
@@ -128,6 +186,7 @@ class RadioSocketClient(
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+          if (myGen != generationCounter.get()) return
           if (this@RadioSocketClient.webSocket === webSocket) {
             this@RadioSocketClient.webSocket = null
           }
@@ -143,6 +202,7 @@ class RadioSocketClient(
         }
       },
     )
+    webSocket = newSocket
   }
 
   private fun handleControlMessage(text: String) {
@@ -157,7 +217,15 @@ class RadioSocketClient(
         val role = if (json.optString("role") == "admin") UserRole.ADMIN else UserRole.USER
         val clientId = json.optInt("clientId", 0)
         val onlineCount = json.optInt("onlineCount", 0)
-        onEvent(RadioSocketEvent.Authenticated(role = role, clientId = clientId, onlineCount = onlineCount))
+        val members = parseMembers(json)
+        onEvent(
+          RadioSocketEvent.Authenticated(
+            role = role,
+            clientId = clientId,
+            onlineCount = onlineCount,
+            members = members,
+          )
+        )
       }
 
       "auth_error" -> {
@@ -175,7 +243,8 @@ class RadioSocketClient(
       "room_state" -> {
         val onlineCount = json.optInt("onlineCount", 0)
         val talkingCount = json.optInt("talkingCount", 0)
-        onEvent(RadioSocketEvent.RoomStateUpdated(onlineCount, talkingCount))
+        val members = parseMembers(json)
+        onEvent(RadioSocketEvent.RoomStateUpdated(onlineCount, talkingCount, members))
       }
 
       "tx_start" -> {
@@ -197,7 +266,34 @@ class RadioSocketClient(
         val message = json.optString("message")
         onEvent(RadioSocketEvent.UserCodeUpdated(ok = ok, message = message))
       }
+
+      "update_admin_code_result" -> {
+        val ok = json.optBoolean("ok", false)
+        val newCode = json.optString("newCode")
+        val message = json.optString("message")
+        onEvent(RadioSocketEvent.AdminCodeUpdated(ok = ok, newCode = newCode, message = message))
+      }
     }
+  }
+
+  private fun parseMembers(json: JSONObject): List<RoomMember> {
+    val array = json.optJSONArray("members") ?: return emptyList()
+    val result = ArrayList<RoomMember>(array.length())
+    for (i in 0 until array.length()) {
+      val item = array.optJSONObject(i) ?: continue
+      val id = item.optInt("id", 0)
+      val label = item.optString("label").ifBlank { "کاربر" }
+      val status = when (item.optString("status")) {
+        "talking" -> MemberStatus.TALKING
+        "online" -> MemberStatus.ONLINE
+        "reconnecting" -> MemberStatus.RECONNECTING
+        else -> MemberStatus.OFFLINE
+      }
+      if (id > 0) {
+        result.add(RoomMember(id = id, label = label, status = status))
+      }
+    }
+    return result
   }
 
   fun sendAudioFrame(pcmBytes: ByteArray): Boolean {
@@ -227,7 +323,21 @@ class RadioSocketClient(
     return ws.send(payload)
   }
 
+  fun sendUpdateAdminCode(newCode: String): Boolean {
+    val ws = webSocket ?: return false
+    val payload = JSONObject()
+      .put("type", "update_admin_code")
+      .put("newCode", newCode)
+      .toString()
+    return ws.send(payload)
+  }
+
   fun disconnect(intentional: Boolean, sendLogoutFrame: Boolean = true) {
+    generationCounter.incrementAndGet()
+    disconnectInternal(intentional, sendLogoutFrame)
+  }
+
+  private fun disconnectInternal(intentional: Boolean, sendLogoutFrame: Boolean) {
     closedIntentionally.set(intentional)
     val ws = webSocket
     webSocket = null
@@ -251,7 +361,7 @@ class RadioSocketClient(
   companion object {
     private const val TAG = "RadioSocketClient"
     private const val HEADER_BYTES = 4
-    private const val MAX_SEND_QUEUE_BYTES = 24576L
+    private const val MAX_SEND_QUEUE_BYTES = 4096L
     private const val CLOSE_AUTH_INVALID = 4003
     private const val CLOSE_CODE_CHANGED = 4004
     private const val CLOSE_REPLACED_SESSION = 4005

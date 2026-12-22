@@ -17,6 +17,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -59,7 +60,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -90,6 +94,8 @@ import com.example.R
 import com.example.ui.ConnectionStatus
 import com.example.ui.RadioUiState
 import com.example.ui.components.ConnectionStatusPill
+import com.example.ui.components.MemberStatusStrip
+import com.example.ui.components.MembersBottomSheet
 import com.example.ui.components.TacticalBackdrop
 import com.example.ui.theme.AlertRed
 import com.example.ui.theme.AlertRedDeep
@@ -109,6 +115,7 @@ import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TransmitAmber
 import com.example.ui.theme.TransmitDeep
 import com.example.ui.theme.TransmitGlow
+import com.example.ui.theme.WarningYellow
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
@@ -134,6 +141,8 @@ fun RadioScreen(
       latestOnPttStop()
     }
   }
+
+  var showMembersSheet by remember { mutableStateOf(false) }
 
   val isConnected = uiState.connectionStatus == ConnectionStatus.CONNECTED
   val effectiveRxCount = maxOf(
@@ -163,8 +172,11 @@ fun RadioScreen(
     label = "audioLevelSmooth",
   )
 
+  val isReconnecting = !isConnected && uiState.connectionStatus == ConnectionStatus.CONNECTING
   val statusHeadline = when {
-    !isConnected && uiState.connectionStatus == ConnectionStatus.CONNECTING ->
+    isReconnecting && uiState.reconnectAttempt > 0 ->
+      stringResource(R.string.status_reconnecting_attempt, uiState.reconnectAttempt)
+    isReconnecting ->
       stringResource(R.string.status_connecting)
     !isConnected ->
       stringResource(R.string.ptt_offline)
@@ -179,6 +191,7 @@ fun RadioScreen(
   }
 
   val modeTag = when {
+    isReconnecting -> "RETRY"
     !isConnected -> "OFF"
     uiState.isTransmitting -> "TX"
     isReceiving -> "RX"
@@ -186,6 +199,7 @@ fun RadioScreen(
   }
 
   val modeSubtext = when {
+    isReconnecting -> stringResource(R.string.status_connecting)
     !isConnected -> stringResource(R.string.ptt_mode_off)
     uiState.isTransmitting -> stringResource(R.string.ptt_mode_tx)
     isReceiving -> stringResource(R.string.ptt_mode_rx)
@@ -194,6 +208,7 @@ fun RadioScreen(
 
   val statusColor by animateColorAsState(
     targetValue = when {
+      isReconnecting -> WarningYellow
       !isConnected -> AlertRed
       uiState.isTransmitting -> TransmitGlow
       isReceiving -> ReceiveCyan
@@ -224,15 +239,18 @@ fun RadioScreen(
         ) {
           ConnectionStatusPill(status = uiState.connectionStatus)
 
-          AnimatedVisibility(visible = isConnected) {
+          AnimatedVisibility(visible = isConnected || uiState.members.isNotEmpty()) {
             Surface(
-              modifier = Modifier.testTag("online_count_badge"),
+              modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag("online_count_badge")
+                .clickable { showMembersSheet = true },
               shape = RoundedCornerShape(50),
               color = CarbonElevated.copy(alpha = 0.94f),
               border = BorderStroke(1.dp, SignalGreen.copy(alpha = 0.35f)),
             ) {
               Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
               ) {
@@ -338,6 +356,15 @@ fun RadioScreen(
         }
       }
 
+      if (uiState.members.isNotEmpty()) {
+        Spacer(modifier = Modifier.height(10.dp))
+        MemberStatusStrip(
+          members = uiState.members,
+          selfClientId = uiState.selfClientId,
+          onClick = { showMembersSheet = true },
+        )
+      }
+
       // Main adaptive Push-to-Talk center stage
       BoxWithConstraints(
         modifier = Modifier
@@ -372,7 +399,7 @@ fun RadioScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         AnimatedVisibility(
-          visible = uiState.connectionStatus == ConnectionStatus.DISCONNECTED,
+          visible = uiState.connectionStatus == ConnectionStatus.DISCONNECTED || uiState.isAutoReconnecting,
           enter = fadeIn(),
           exit = fadeOut(),
         ) {
@@ -383,10 +410,13 @@ fun RadioScreen(
               .testTag("reconnect_button"),
             shape = RoundedCornerShape(14.dp),
             colors = ButtonDefaults.buttonColors(
-              containerColor = AlertRedDeep,
-              contentColor = TextPrimary,
+              containerColor = if (uiState.isAutoReconnecting) CarbonElevated else AlertRedDeep,
+              contentColor = if (uiState.isAutoReconnecting) WarningYellow else TextPrimary,
             ),
-            border = BorderStroke(1.dp, AlertRed.copy(alpha = 0.6f)),
+            border = BorderStroke(
+              1.dp,
+              if (uiState.isAutoReconnecting) WarningYellow.copy(alpha = 0.55f) else AlertRed.copy(alpha = 0.6f),
+            ),
           ) {
             Icon(
               imageVector = Icons.Rounded.Refresh,
@@ -395,7 +425,9 @@ fun RadioScreen(
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-              text = stringResource(R.string.ptt_reconnect),
+              text = stringResource(
+                if (uiState.isAutoReconnecting) R.string.ptt_reconnect_now else R.string.ptt_reconnect
+              ),
               style = MaterialTheme.typography.labelLarge,
             )
           }
@@ -544,6 +576,15 @@ fun RadioScreen(
           }
         }
       }
+    }
+
+    if (showMembersSheet) {
+      MembersBottomSheet(
+        members = uiState.members,
+        selfClientId = uiState.selfClientId,
+        onlineCount = uiState.onlineCount,
+        onDismiss = { showMembersSheet = false },
+      )
     }
   }
 }

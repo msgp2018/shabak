@@ -1,5 +1,7 @@
 package com.example.ui
 
+import com.example.network.RoomMember
+
 sealed interface AppScreen {
   data object Login : AppScreen
   data object Radio : AppScreen
@@ -16,8 +18,12 @@ data class RadioUiState(
   val screen: AppScreen = AppScreen.Login,
   val serverUrl: String = "",
   val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
+  val selfClientId: Int = 0,
   val onlineCount: Int = 0,
   val serverTalkingCount: Int = 0,
+  val members: List<RoomMember> = emptyList(),
+  val isAutoReconnecting: Boolean = false,
+  val reconnectAttempt: Int = 0,
 
   // Login screen state
   val codeInput: String = "",
@@ -39,4 +45,8 @@ data class RadioUiState(
   val isSavingCode: Boolean = false,
   val adminMessage: String? = null,
   val adminMessageIsError: Boolean = false,
+  val newAdminCodeInput: String = "",
+  val isSavingAdminCode: Boolean = false,
+  val adminCodeMessage: String? = null,
+  val adminCodeMessageIsError: Boolean = false,
 )

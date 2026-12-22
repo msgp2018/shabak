@@ -12,8 +12,7 @@ const { WebSocketServer, WebSocket } = require('ws');
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const HOST = '0.0.0.0';
 
-// Fixed master/admin code (cannot be modified via the API/app)
-const ADMIN_CODE = String(process.env.ADMIN_CODE || '090174').trim();
+const DEFAULT_ADMIN_CODE = String(process.env.ADMIN_CODE || '090174').trim();
 const DEFAULT_USER_CODE = String(process.env.USER_CODE || '88858885').trim();
 
 // Confine persisted config file strictly inside the server directory
@@ -27,11 +26,14 @@ if (!DATA_FILE.startsWith(BASE_DIR + path.sep)) {
 // Limits & timings
 const MAX_PAYLOAD_BYTES = 16384; // Comfortable for 20-120ms PCM16 16kHz frames
 const MAX_AUDIO_CHUNK_BYTES = 8192;
-const MAX_USER_BUFFERED_BYTES = 49152; // Drop stale audio frames on slow links (low latency)
-const AUTH_TIMEOUT_MS = 8000;
+const MAX_USER_BUFFERED_BYTES = 24576; // Tight buffer drops stale audio immediately for low latency
+const AUTH_TIMEOUT_MS = 15000;
 const HEARTBEAT_INTERVAL_MS = 8000; // Fast dead-connection cleanup for accurate online count
-const TX_TIMEOUT_MS = 600; // Clear active speaker state if a client stalls mid-burst
-const MAX_FAILED_ATTEMPTS = 8;
+const TX_TIMEOUT_MS = 500; // Clear active speaker state promptly after speech ends
+const RECONNECT_GRACE_MS = 45_000; // Show 'reconnecting' briefly after unexpected drop
+const OFFLINE_RETENTION_MS = 5 * 60_000; // Keep recently disconnected entries briefly
+const MAX_MEMBERS_LIST = 40;
+const MAX_FAILED_ATTEMPTS = 20;
 const FAILED_WINDOW_MS = 60_000;
 const CODE_REGEX = /^\d{4,12}$/;
 
@@ -62,27 +64,33 @@ function ensureParentDir(filePath) {
   }
 }
 
-function loadUserCode() {
+function loadConfig() {
+  let userCode = DEFAULT_USER_CODE;
+  let adminCode = DEFAULT_ADMIN_CODE;
   try {
     if (fs.existsSync(DATA_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
       if (parsed && typeof parsed.userCode === 'string' && CODE_REGEX.test(parsed.userCode)) {
-        console.log('[config] Loaded persisted user code from disk.');
-        return parsed.userCode;
+        userCode = parsed.userCode;
       }
+      if (parsed && typeof parsed.adminCode === 'string' && CODE_REGEX.test(parsed.adminCode)) {
+        adminCode = parsed.adminCode;
+      }
+      console.log('[config] Loaded persisted codes from disk.');
     }
   } catch (err) {
-    console.warn('[config] Failed to read config file, falling back to default:', err.message);
+    console.warn('[config] Failed to read config file, falling back to defaults:', err.message);
   }
-  return DEFAULT_USER_CODE;
+  return { userCode, adminCode };
 }
 
-function persistUserCode(newCode) {
+function persistConfig(userCode, adminCode) {
   ensureParentDir(DATA_FILE);
   const tmpFile = `${DATA_FILE}.tmp`;
   const payload = JSON.stringify(
     {
-      userCode: newCode,
+      userCode,
+      adminCode,
       updatedAt: new Date().toISOString(),
     },
     null,
@@ -92,11 +100,13 @@ function persistUserCode(newCode) {
   fs.renameSync(tmpFile, DATA_FILE);
 }
 
-let currentUserCode = loadUserCode();
+const initialConfig = loadConfig();
+let currentUserCode = initialConfig.userCode;
+let currentAdminCode = initialConfig.adminCode;
 
 try {
   if (!fs.existsSync(DATA_FILE)) {
-    persistUserCode(currentUserCode);
+    persistConfig(currentUserCode, currentAdminCode);
   }
 } catch (err) {
   console.warn('[config] Could not initialize config file (in-memory only):', err.message);
@@ -153,8 +163,10 @@ pruneTimer.unref();
 // Room State (deduplicated by deviceId for 100% accurate online count)
 // ---------------------------------------------------------------------------
 let nextClientId = 1;
+let nextUserNumber = 1;
 const userClients = new Set(); // Only authenticated live 'user' sockets
 const userByDevice = new Map(); // deviceId -> ws
+const memberRecords = new Map(); // memberKey -> { key, id, number, label, status, lastChangedMs }
 const allClients = new Set(); // Users + Admins
 const activeSpeakers = new Map(); // clientId -> lastAudioTimestampMs
 
@@ -164,11 +176,93 @@ function allocateClientId() {
   return id;
 }
 
+function getMemberKey(deviceId, clientId) {
+  return deviceId ? `dev:${deviceId}` : `cid:${clientId}`;
+}
+
+function upsertMemberOnline(ws) {
+  const key = getMemberKey(ws.deviceId, ws.clientId);
+  ws.memberKey = key;
+  const existing = memberRecords.get(key);
+  if (existing) {
+    existing.id = ws.clientId;
+    existing.status = 'online';
+    existing.lastChangedMs = Date.now();
+  } else {
+    const number = nextUserNumber++;
+    memberRecords.set(key, {
+      key,
+      id: ws.clientId,
+      number,
+      label: `کاربر ${number}`,
+      status: 'online',
+      lastChangedMs: Date.now(),
+    });
+  }
+}
+
+function setMemberStatusByKey(key, status) {
+  if (!key) return;
+  const rec = memberRecords.get(key);
+  if (!rec) return;
+  if (rec.status !== status) {
+    rec.status = status;
+    rec.lastChangedMs = Date.now();
+  }
+}
+
+function setMemberStatusByClientId(clientId, status) {
+  for (const rec of memberRecords.values()) {
+    if (rec.id === clientId) {
+      if (rec.status !== status) {
+        rec.status = status;
+        rec.lastChangedMs = Date.now();
+      }
+      return;
+    }
+  }
+}
+
+function pruneMemberRecords() {
+  const now = Date.now();
+  let changed = false;
+  for (const [key, rec] of memberRecords.entries()) {
+    if (rec.status === 'reconnecting' && now - rec.lastChangedMs > RECONNECT_GRACE_MS) {
+      rec.status = 'offline';
+      rec.lastChangedMs = now;
+      changed = true;
+    } else if (rec.status === 'offline' && now - rec.lastChangedMs > OFFLINE_RETENTION_MS) {
+      memberRecords.delete(key);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function buildMembersList() {
+  pruneMemberRecords();
+  const statusRank = { talking: 0, online: 1, reconnecting: 2, offline: 3 };
+  return Array.from(memberRecords.values())
+    .sort((a, b) => {
+      const ra = statusRank[a.status] ?? 4;
+      const rb = statusRank[b.status] ?? 4;
+      if (ra !== rb) return ra - rb;
+      return a.number - b.number;
+    })
+    .slice(0, MAX_MEMBERS_LIST)
+    .map((rec) => ({
+      id: rec.id,
+      label: rec.label,
+      status: activeSpeakers.has(rec.id) && rec.status === 'online' ? 'talking' : rec.status,
+    }));
+}
+
 function pruneClosedClients() {
   for (const ws of Array.from(userClients)) {
     if (ws.readyState !== WebSocket.OPEN) {
       userClients.delete(ws);
       activeSpeakers.delete(ws.clientId);
+      setMemberStatusByKey(ws.memberKey, 'reconnecting');
       if (ws.deviceId && userByDevice.get(ws.deviceId) === ws) {
         userByDevice.delete(ws.deviceId);
       }
@@ -179,6 +273,7 @@ function pruneClosedClients() {
       allClients.delete(ws);
     }
   }
+  pruneMemberRecords();
 }
 
 function sendJson(ws, obj) {
@@ -193,6 +288,7 @@ function broadcastRoomState() {
   for (const [id, ts] of activeSpeakers.entries()) {
     if (now - ts > TX_TIMEOUT_MS) {
       activeSpeakers.delete(id);
+      setMemberStatusByClientId(id, 'online');
     }
   }
 
@@ -200,6 +296,7 @@ function broadcastRoomState() {
     type: 'room_state',
     onlineCount: userClients.size,
     talkingCount: activeSpeakers.size,
+    members: buildMembersList(),
   });
 
   for (const client of allClients) {
@@ -218,7 +315,7 @@ function broadcastTxEvent(type, senderId) {
   }
 }
 
-function removeAuthenticatedClient(ws) {
+function removeAuthenticatedClient(ws, reason = 'unexpected') {
   if (!ws.authenticated) return;
   ws.authenticated = false;
   allClients.delete(ws);
@@ -231,8 +328,15 @@ function removeAuthenticatedClient(ws) {
     if (activeSpeakers.delete(ws.clientId)) {
       broadcastTxEvent('tx_stop', ws.clientId);
     }
-    broadcastRoomState();
-    console.log(`[room] User disconnected (id=${ws.clientId}, online=${userClients.size})`);
+    if (reason === 'logout') {
+      setMemberStatusByKey(ws.memberKey, 'offline');
+    } else if (reason === 'unexpected') {
+      setMemberStatusByKey(ws.memberKey, 'reconnecting');
+    }
+    if (reason !== 'replaced') {
+      broadcastRoomState();
+    }
+    console.log(`[room] User disconnected (id=${ws.clientId}, reason=${reason}, online=${userClients.size})`);
   } else {
     console.log(`[auth] Admin disconnected (id=${ws.clientId})`);
   }
@@ -268,6 +372,8 @@ function kickAllUsersForCodeChange() {
     }
   }
 
+  memberRecords.clear();
+  nextUserNumber = 1;
   broadcastRoomState();
   return targets.length;
 }
@@ -285,12 +391,8 @@ function broadcastAudioFrame(sender, pcmBuffer) {
   const isNewBurst = !activeSpeakers.has(sender.clientId);
   activeSpeakers.set(sender.clientId, now);
 
-  if (isNewBurst) {
-    broadcastTxEvent('tx_start', sender.clientId);
-    broadcastRoomState();
-  }
-
   // Wire format: [4-byte uint32BE senderId][PCM16 LE mono samples]
+  // Forward the raw voice packet FIRST so the very first syllable never waits behind JSON updates
   const packet = Buffer.allocUnsafe(4 + pcmBuffer.length);
   packet.writeUInt32BE(sender.clientId, 0);
   pcmBuffer.copy(packet, 4);
@@ -300,6 +402,12 @@ function broadcastAudioFrame(sender, pcmBuffer) {
     if (client.readyState !== WebSocket.OPEN) continue;
     if (client.bufferedAmount > MAX_USER_BUFFERED_BYTES) continue;
     client.send(packet, { binary: true });
+  }
+
+  if (isNewBurst) {
+    setMemberStatusByKey(sender.memberKey, 'talking');
+    broadcastTxEvent('tx_start', sender.clientId);
+    broadcastRoomState();
   }
 }
 
@@ -338,6 +446,10 @@ const wss = new WebSocketServer({
 });
 
 wss.on('connection', (ws, req) => {
+  // Disable Nagle's algorithm so every 20ms voice packet flushes immediately worldwide
+  if (req.socket && typeof req.socket.setNoDelay === 'function') {
+    req.socket.setNoDelay(true);
+  }
   const ip = getClientIp(req);
   ws.isAlive = true;
   ws.authenticated = false;
@@ -402,7 +514,7 @@ wss.on('connection', (ws, req) => {
       const deviceId = /^[a-zA-Z0-9_-]{8,64}$/.test(rawDeviceId) ? rawDeviceId : null;
       clearTimeout(authTimer);
 
-      if (code.length > 0 && safeCodeEquals(code, ADMIN_CODE)) {
+      if (code.length > 0 && safeCodeEquals(code, currentAdminCode)) {
         clearFailedAttempts(ip);
         ws.authenticated = true;
         ws.role = 'admin';
@@ -415,6 +527,7 @@ wss.on('connection', (ws, req) => {
           role: 'admin',
           clientId: ws.clientId,
           onlineCount: userClients.size,
+          members: buildMembersList(),
         });
         console.log(`[auth] Admin connected (id=${ws.clientId})`);
         return;
@@ -453,6 +566,7 @@ wss.on('connection', (ws, req) => {
         if (deviceId) {
           userByDevice.set(deviceId, ws);
         }
+        upsertMemberOnline(ws);
         pruneClosedClients();
 
         sendJson(ws, {
@@ -460,9 +574,10 @@ wss.on('connection', (ws, req) => {
           role: 'user',
           clientId: ws.clientId,
           onlineCount: userClients.size,
+          members: buildMembersList(),
         });
         broadcastRoomState();
-        console.log(`[auth] User connected (id=${ws.clientId}, online=${userClients.size})`);
+        console.log(`[auth] User connected (id=${ws.clientId}, label=${memberRecords.get(ws.memberKey)?.label}, online=${userClients.size})`);
         return;
       }
 
@@ -479,13 +594,14 @@ wss.on('connection', (ws, req) => {
     }
 
     if (msg.type === 'logout') {
-      removeAuthenticatedClient(ws);
+      removeAuthenticatedClient(ws, 'logout');
       ws.close(1000, 'Logout');
       return;
     }
 
     if (msg.type === 'tx_start' && ws.role === 'user') {
       activeSpeakers.set(ws.clientId, Date.now());
+      setMemberStatusByKey(ws.memberKey, 'talking');
       broadcastTxEvent('tx_start', ws.clientId);
       broadcastRoomState();
       return;
@@ -493,6 +609,7 @@ wss.on('connection', (ws, req) => {
 
     if (msg.type === 'tx_stop' && ws.role === 'user') {
       activeSpeakers.delete(ws.clientId);
+      setMemberStatusByKey(ws.memberKey, 'online');
       broadcastTxEvent('tx_stop', ws.clientId);
       broadcastRoomState();
       return;
@@ -518,7 +635,7 @@ wss.on('connection', (ws, req) => {
         return;
       }
 
-      if (safeCodeEquals(newCode, ADMIN_CODE)) {
+      if (safeCodeEquals(newCode, currentAdminCode)) {
         sendJson(ws, {
           type: 'update_user_code_result',
           ok: false,
@@ -529,7 +646,7 @@ wss.on('connection', (ws, req) => {
 
       currentUserCode = newCode;
       try {
-        persistUserCode(newCode);
+        persistConfig(currentUserCode, currentAdminCode);
       } catch (err) {
         console.warn('[config] Failed to persist updated user code:', err.message);
       }
@@ -546,6 +663,52 @@ wss.on('connection', (ws, req) => {
             : 'کد عادی جدید با موفقیت ذخیره شد',
       });
       console.log(`[admin] User passcode updated (kicked=${kickedCount})`);
+      return;
+    }
+
+    if (msg.type === 'update_admin_code') {
+      if (ws.role !== 'admin') {
+        sendJson(ws, {
+          type: 'update_admin_code_result',
+          ok: false,
+          message: 'دسترسی غیرمجاز',
+        });
+        return;
+      }
+
+      const newCode = typeof msg.newCode === 'string' ? msg.newCode.trim() : '';
+      if (!CODE_REGEX.test(newCode)) {
+        sendJson(ws, {
+          type: 'update_admin_code_result',
+          ok: false,
+          message: 'کد مادر باید بین ۴ تا ۱۲ رقم عددی باشد',
+        });
+        return;
+      }
+
+      if (safeCodeEquals(newCode, currentUserCode)) {
+        sendJson(ws, {
+          type: 'update_admin_code_result',
+          ok: false,
+          message: 'کد مادر نمی‌تواند با کد عادی یکسان باشد',
+        });
+        return;
+      }
+
+      currentAdminCode = newCode;
+      try {
+        persistConfig(currentUserCode, currentAdminCode);
+      } catch (err) {
+        console.warn('[config] Failed to persist updated admin code:', err.message);
+      }
+
+      sendJson(ws, {
+        type: 'update_admin_code_result',
+        ok: true,
+        newCode,
+        message: 'کد مادر جدید با موفقیت ذخیره شد',
+      });
+      console.log('[admin] Master passcode updated.');
     }
   });
 
@@ -589,9 +752,14 @@ const heartbeatTimer = setInterval(() => {
   for (const [id, ts] of activeSpeakers.entries()) {
     if (now - ts > TX_TIMEOUT_MS) {
       activeSpeakers.delete(id);
+      setMemberStatusByClientId(id, 'online');
       broadcastTxEvent('tx_stop', id);
       stateChanged = true;
     }
+  }
+
+  if (pruneMemberRecords()) {
+    stateChanged = true;
   }
 
   if (stateChanged) {

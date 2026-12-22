@@ -9,9 +9,7 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
-import android.os.Build
 import android.os.Process
 import android.util.Log
 import java.util.concurrent.ConcurrentHashMap
@@ -21,11 +19,14 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.sqrt
 
 /**
- * Low-latency live streaming walkie-talkie voice engine:
- * - Capture: AudioRecord 16kHz mono PCM16, 40ms frames (1280 bytes, 25 pkt/s) streamed
- *   immediately while PTT is held — never records-then-sends.
- * - Playback: USAGE_MEDIA loudspeaker AudioTrack for loud, crystal-clear output on every
- *   Android device with per-sender jitter buffers, real-time multi-speaker mixing, and soft clipping.
+ * Ultra-low-latency, clean-voice walkie-talkie audio engine:
+ * - 20ms frames (320 samples / 640 bytes @ 16kHz mono PCM16) for snappy real-time TX/RX.
+ * - Clean voice DSP chain on capture: high-pass (~160Hz) removes rumble/DC hum,
+ *   gentle low-pass (~3.8kHz) removes high-frequency hiss, and smooth noise gate
+ *   silences idle background static so channels stay crisp and noise-free.
+ * - Unity gain (no AGC/double-preamp clipping) with soft multi-speaker limiting only
+ *   when multiple peers talk simultaneously.
+ * - Single-frame jitter start (20ms) and tight queue cap (100ms) for minimum delay.
  */
 class PttAudioEngine(
   context: Context,
@@ -47,7 +48,6 @@ class PttAudioEngine(
   private var audioRecord: AudioRecord? = null
   private var echoCanceler: AcousticEchoCanceler? = null
   private var noiseSuppressor: NoiseSuppressor? = null
-  private var gainControl: AutomaticGainControl? = null
 
   private var audioTrack: AudioTrack? = null
 
@@ -57,6 +57,7 @@ class PttAudioEngine(
     @Volatile var lastFrameTimeMs: Long = System.currentTimeMillis()
     @Volatile var startedPlaying: Boolean = false
     @Volatile var missedFrames: Int = 0
+    var needsFadeIn: Boolean = true
   }
 
   private val senderStreams = ConcurrentHashMap<Int, SenderStream>()
@@ -68,7 +69,6 @@ class PttAudioEngine(
   fun startPlayback() {
     if (isPlaybackRunning.getAndSet(true)) return
 
-    // Ensure standard loud media routing so voice never gets stuck in quiet earpiece mode
     try {
       audioManager.mode = AudioManager.MODE_NORMAL
     } catch (_: SecurityException) {
@@ -81,9 +81,10 @@ class PttAudioEngine(
       SAMPLE_RATE_HZ,
       AudioFormat.CHANNEL_OUT_MONO,
       AudioFormat.ENCODING_PCM_16BIT,
-    ).coerceAtLeast(FRAME_BYTES * 3)
+    ).coerceAtLeast(FRAME_BYTES * 2)
 
-    val bufferBytes = maxOf(minBufBytes, FRAME_BYTES * 6)
+    // Ultra-tight streaming buffer (~40ms) for lowest mouth-to-ear latency
+    val bufferBytes = maxOf(minBufBytes, FRAME_BYTES * 2)
 
     val attrs = AudioAttributes.Builder()
       .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -96,18 +97,13 @@ class PttAudioEngine(
       .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
       .build()
 
-    val trackBuilder = AudioTrack.Builder()
-      .setAudioAttributes(attrs)
-      .setAudioFormat(format)
-      .setBufferSizeInBytes(bufferBytes)
-      .setTransferMode(AudioTrack.MODE_STREAM)
-
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-    }
-
     val track = try {
-      trackBuilder.build()
+      AudioTrack.Builder()
+        .setAudioAttributes(attrs)
+        .setAudioFormat(format)
+        .setBufferSizeInBytes(bufferBytes)
+        .setTransferMode(AudioTrack.MODE_STREAM)
+        .build()
     } catch (e: Exception) {
       Log.e(TAG, "Failed to create AudioTrack", e)
       isPlaybackRunning.set(false)
@@ -124,6 +120,7 @@ class PttAudioEngine(
       val silenceSamples = ShortArray(FRAME_SAMPLES)
       var lastReportedSpeakers = -1
       var lastReportMs = 0L
+      var prevOutSample = 0
 
       try {
         track.play()
@@ -149,6 +146,7 @@ class PttAudioEngine(
               ) {
                 stream.startedPlaying = true
                 stream.missedFrames = 0
+                stream.needsFadeIn = true
               } else {
                 continue
               }
@@ -160,26 +158,37 @@ class PttAudioEngine(
               stream.missedFrames = 0
               activeCount++
               val len = minOf(frame.size, FRAME_SAMPLES)
-              for (i in 0 until len) {
-                mixAccum[i] += frame[i].toInt()
+              if (stream.needsFadeIn) {
+                stream.needsFadeIn = false
+                val fadeLen = minOf(FADE_SAMPLES, len)
+                for (i in 0 until len) {
+                  val gain = if (i < fadeLen) i.toFloat() / fadeLen else 1f
+                  mixAccum[i] += (frame[i] * gain).toInt()
+                }
+              } else {
+                for (i in 0 until len) {
+                  mixAccum[i] += frame[i].toInt()
+                }
               }
             } else {
-              // Hold burst open briefly across tiny mobile jitter gaps instead of chopping
               stream.missedFrames++
               if (stream.missedFrames > MAX_MISSED_FRAMES) {
                 stream.startedPlaying = false
+                stream.needsFadeIn = true
               }
             }
           }
 
           if (activeCount > 0 && !isMuted.get()) {
             var sumSq = 0.0
-            val speakerScale = if (activeCount > 1) 0.72f else 1.0f
+            val multiScale = if (activeCount > 1) (1f / sqrt(activeCount.toFloat())) else 1f
             for (i in 0 until FRAME_SAMPLES) {
-              val boosted = (mixAccum[i] * RX_PREAMP_GAIN * speakerScale).toInt()
-              val clamped = softClip(boosted)
-              val s = clamped.toShort()
-              outSamples[i] = s
+              val scaled = (mixAccum[i] * multiScale).toInt()
+              // Smooth single-pole output filter eliminates sharp digital quantization hiss
+              val smoothed = ((scaled * 3) + prevOutSample) / 4
+              prevOutSample = smoothed
+              val clamped = softClip(smoothed)
+              outSamples[i] = clamped.toShort()
               val norm = clamped / 32768.0
               sumSq += norm * norm
             }
@@ -189,17 +198,19 @@ class PttAudioEngine(
             if (activeCount != lastReportedSpeakers || nowMs - lastReportMs >= LEVEL_REPORT_MS) {
               lastReportedSpeakers = activeCount
               lastReportMs = nowMs
-              onRxStateChanged(activeCount, (rms * 3.4f).coerceIn(0f, 1f))
+              onRxStateChanged(activeCount, (rms * 3.5f).coerceIn(0f, 1f))
             }
           } else if (activeCount > 0) {
+            prevOutSample = 0
             track.write(silenceSamples, 0, FRAME_SAMPLES, AudioTrack.WRITE_BLOCKING)
           } else {
+            prevOutSample = 0
             if (lastReportedSpeakers != 0) {
               lastReportedSpeakers = 0
               onRxStateChanged(0, 0f)
             }
             val elapsedMs = (System.nanoTime() - cycleStartNs) / 1_000_000L
-            val sleepMs = (IDLE_POLL_MS - elapsedMs).coerceAtLeast(4L)
+            val sleepMs = (IDLE_POLL_MS - elapsedMs).coerceAtLeast(3L)
             try {
               Thread.sleep(sleepMs)
             } catch (_: InterruptedException) {
@@ -227,8 +238,7 @@ class PttAudioEngine(
   }
 
   /**
-   * Lock-free enqueue called directly from the WebSocket reader thread so incoming
-   * speech never waits on Android's main UI thread.
+   * Lock-free enqueue called directly from the WebSocket reader thread for minimum latency.
    */
   fun enqueueIncomingAudio(senderId: Int, pcmBytes: ByteArray, offset: Int, length: Int) {
     if (!isPlaybackRunning.get() || length <= 0 || length % 2 != 0) return
@@ -237,7 +247,6 @@ class PttAudioEngine(
     val stream = senderStreams.getOrPut(senderId) { SenderStream() }
     stream.lastFrameTimeMs = System.currentTimeMillis()
 
-    // Support arbitrary incoming chunk sizes cleanly by slicing into FRAME_SAMPLES
     var sampleIdx = 0
     while (sampleIdx < totalSamples) {
       val chunkSamples = minOf(FRAME_SAMPLES, totalSamples - sampleIdx)
@@ -254,7 +263,7 @@ class PttAudioEngine(
       sampleIdx += chunkSamples
     }
 
-    // Bound queue depth so latency stays under ~250ms even on flaky networks
+    // Strict queue cap (~100ms) drops stale frames so playback stays ultra-live
     while (stream.queuedFrames.get() > MAX_QUEUE_FRAMES) {
       if (stream.queue.poll() != null) {
         stream.queuedFrames.decrementAndGet()
@@ -283,7 +292,7 @@ class PttAudioEngine(
       return false
     }
 
-    val recordBufBytes = maxOf(minBufBytes, FRAME_BYTES * 3)
+    val recordBufBytes = minBufBytes
 
     val record = try {
       AudioRecord(
@@ -313,7 +322,15 @@ class PttAudioEngine(
     recordThread = Thread({
       Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
       val frameBuf = ByteArray(FRAME_BYTES)
+      val dspOut = ByteArray(FRAME_BYTES)
       var lastLevelReportMs = 0L
+
+      // Capture DSP filter state (removes DC hum, wind rumble, and high-frequency static)
+      var hpPrevIn = 0.0
+      var hpPrevOut = 0.0
+      var lpPrev = 0.0
+      var gateGain = 0.0
+      var firstFrame = true
 
       try {
         record.startRecording()
@@ -338,13 +355,57 @@ class PttAudioEngine(
           }
 
           if (bytesRead == FRAME_BYTES && isRecording.get()) {
-            val boosted = applyTxGainAndCopy(frameBuf)
-            onAudioFrameCaptured(boosted)
+            // Pass 1: compute filtered samples & frame energy
+            val filtered = DoubleArray(FRAME_SAMPLES)
+            var sumSq = 0.0
+            for (s in 0 until FRAME_SAMPLES) {
+              val byteIdx = s * 2
+              val low = frameBuf[byteIdx].toInt() and 0xFF
+              val high = frameBuf[byteIdx + 1].toInt()
+              val raw = ((high shl 8) or low).toShort().toDouble()
+
+              // High-pass (~160Hz) removes DC offset & handling/wind rumble
+              val hp = HP_ALPHA * (hpPrevOut + raw - hpPrevIn)
+              hpPrevIn = raw
+              hpPrevOut = hp
+
+              // Gentle low-pass (~3.8kHz) strips high-frequency mic static hiss
+              val lp = lpPrev + LP_ALPHA * (hp - lpPrev)
+              lpPrev = lp
+
+              filtered[s] = lp
+              val norm = lp / 32768.0
+              sumSq += norm * norm
+            }
+
+            val rms = sqrt(sumSq / FRAME_SAMPLES).toFloat()
+            val targetGate = if (rms >= NOISE_GATE_THRESHOLD) 1.0 else NOISE_GATE_FLOOR
+            val fadeStep = if (targetGate > gateGain) GATE_ATTACK_STEP else GATE_RELEASE_STEP
+
+            // Pass 2: apply smooth noise gate + click-free start fade
+            for (s in 0 until FRAME_SAMPLES) {
+              gateGain += (targetGate - gateGain) * fadeStep
+              val startFade = if (firstFrame && s < FADE_SAMPLES) s.toDouble() / FADE_SAMPLES else 1.0
+              val clean = softClip((filtered[s] * gateGain * startFade).toInt())
+              val byteIdx = s * 2
+              dspOut[byteIdx] = (clean and 0xFF).toByte()
+              dspOut[byteIdx + 1] = ((clean shr 8) and 0xFF).toByte()
+            }
+            firstFrame = false
+
+            // Send immediately over WebSocket (only silence-skip? No, sending quiet gated frame keeps clock smooth)
+            val payload = dspOut.copyOf()
+            onAudioFrameCaptured(payload)
 
             val now = System.currentTimeMillis()
             if (now - lastLevelReportMs >= LEVEL_REPORT_MS) {
               lastLevelReportMs = now
-              onTxLevelChanged(computeRmsLevel(boosted))
+              val displayLevel = if (rms >= NOISE_GATE_THRESHOLD) {
+                (rms * 3.8f).coerceIn(0f, 1f)
+              } else {
+                0f
+              }
+              onTxLevelChanged(displayLevel)
             }
           }
         }
@@ -377,7 +438,7 @@ class PttAudioEngine(
     recordThread = null
     if (thread != null && thread != Thread.currentThread()) {
       try {
-        thread.join(250)
+        thread.join(200)
       } catch (_: InterruptedException) {
       }
     }
@@ -392,48 +453,30 @@ class PttAudioEngine(
     if (thread != null && thread != Thread.currentThread()) {
       thread.interrupt()
       try {
-        thread.join(300)
+        thread.join(250)
       } catch (_: InterruptedException) {
       }
     }
     senderStreams.clear()
   }
 
-  private fun applyTxGainAndCopy(src: ByteArray): ByteArray {
-    val out = ByteArray(src.size)
-    var i = 0
-    while (i + 1 < src.size) {
-      val low = src[i].toInt() and 0xFF
-      val high = src[i + 1].toInt()
-      val sample = ((high shl 8) or low).toShort().toInt()
-      val boosted = softClip((sample * TX_PREAMP_GAIN).toInt())
-      out[i] = (boosted and 0xFF).toByte()
-      out[i + 1] = ((boosted shr 8) and 0xFF).toByte()
-      i += 2
-    }
-    return out
-  }
-
-  // Smooth saturation limiter preventing harsh digital distortion on loud speech
   private fun softClip(sample: Int): Int {
-    val limit = 30000
+    val limit = 29000
     return when {
-      sample > limit -> limit + ((sample - limit) / 6).coerceAtMost(2767)
-      sample < -limit -> -limit + ((sample + limit) / 6).coerceAtLeast(-2768)
+      sample > limit -> limit + ((sample - limit) / 6).coerceAtMost(3767)
+      sample < -limit -> -limit + ((sample + limit) / 6).coerceAtLeast(-3768)
       else -> sample
     }
   }
 
   private fun attachAudioEffects(sessionId: Int) {
+    // Enable hardware AEC & NoiseSuppressor only; intentionally skip AGC to avoid hiss amplification
     try {
       if (AcousticEchoCanceler.isAvailable()) {
         echoCanceler = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
       }
       if (NoiseSuppressor.isAvailable()) {
         noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
-      }
-      if (AutomaticGainControl.isAvailable()) {
-        gainControl = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
       }
     } catch (e: Exception) {
       Log.w(TAG, "Optional audio effects unavailable", e)
@@ -449,46 +492,32 @@ class PttAudioEngine(
       noiseSuppressor?.release()
     } catch (_: Exception) {
     }
-    try {
-      gainControl?.release()
-    } catch (_: Exception) {
-    }
     echoCanceler = null
     noiseSuppressor = null
-    gainControl = null
-  }
-
-  private fun computeRmsLevel(pcmBytes: ByteArray): Float {
-    var sumSq = 0.0
-    val sampleCount = pcmBytes.size / 2
-    var i = 0
-    while (i + 1 < pcmBytes.size) {
-      val low = pcmBytes[i].toInt() and 0xFF
-      val high = pcmBytes[i + 1].toInt()
-      val sample = ((high shl 8) or low).toShort() / 32768.0
-      sumSq += sample * sample
-      i += 2
-    }
-    if (sampleCount == 0) return 0f
-    return (sqrt(sumSq / sampleCount).toFloat() * 3.8f).coerceIn(0f, 1f)
   }
 
   companion object {
     private const val TAG = "PttAudioEngine"
 
     const val SAMPLE_RATE_HZ = 16000
-    const val FRAME_SAMPLES = 640 // 40ms @ 16kHz -> 25 packets/s (smooth on mobile networks)
-    const val FRAME_BYTES = FRAME_SAMPLES * 2 // 1280 bytes (PCM 16-bit mono)
+    const val FRAME_SAMPLES = 320 // 20ms @ 16kHz -> ultra-fast real-time VoIP frame
+    const val FRAME_BYTES = FRAME_SAMPLES * 2 // 640 bytes (PCM 16-bit mono)
 
-    private const val IDLE_POLL_MS = 12L
-    private const val JITTER_START_FRAMES = 2 // 80ms initial cushion
-    private const val JITTER_FORCE_PLAY_MS = 90L
-    private const val MAX_MISSED_FRAMES = 2 // Hold burst across small network jitter
-    private const val MAX_QUEUE_FRAMES = 7 // Max ~280ms cap so voice stays live
-    private const val SENDER_TIMEOUT_MS = 550L
+    private const val FADE_SAMPLES = 48 // 3ms click-free fade-in
+    private const val IDLE_POLL_MS = 2L
+    private const val JITTER_START_FRAMES = 1 // Start playing after just 1 frame (20ms!)
+    private const val JITTER_FORCE_PLAY_MS = 15L
+    private const val MAX_MISSED_FRAMES = 2 // 40ms holdover grace
+    private const val MAX_QUEUE_FRAMES = 3 // Ultra-tight 60ms queue cap for minimal delay
+    private const val SENDER_TIMEOUT_MS = 350L
     private const val LEVEL_REPORT_MS = 35L
 
-    private const val TX_PREAMP_GAIN = 1.45f
-    private const val RX_PREAMP_GAIN = 1.35f
+    // Voice-band DSP filter constants (16kHz sample rate)
+    private const val HP_ALPHA = 0.94 // ~160 Hz high-pass (cuts hum/rumble/DC)
+    private const val LP_ALPHA = 0.62 // ~3.8 kHz low-pass (cuts high-freq static hiss)
+    private const val NOISE_GATE_THRESHOLD = 0.012f
+    private const val NOISE_GATE_FLOOR = 0.08
+    private const val GATE_ATTACK_STEP = 0.08
+    private const val GATE_RELEASE_STEP = 0.008
   }
 }

@@ -66,6 +66,7 @@ import com.example.R
 import com.example.ui.ConnectionStatus
 import com.example.ui.RadioUiState
 import com.example.ui.components.ConnectionStatusPill
+import com.example.ui.components.MemberStatusCardList
 import com.example.ui.components.TacticalBackdrop
 import com.example.ui.theme.AlertRed
 import com.example.ui.theme.AlertRedDeep
@@ -83,12 +84,15 @@ import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TransmitAmber
+import com.example.ui.theme.WarningYellow
 
 @Composable
 fun AdminScreen(
   uiState: RadioUiState,
   onNewCodeChanged: (String) -> Unit,
   onSaveNewCode: () -> Unit,
+  onNewAdminCodeChanged: (String) -> Unit,
+  onSaveNewAdminCode: () -> Unit,
   onReconnect: () -> Unit,
   onLogout: () -> Unit,
 ) {
@@ -222,6 +226,13 @@ fun AdminScreen(
               }
             }
           }
+
+          Spacer(modifier = Modifier.height(14.dp))
+
+          MemberStatusCardList(
+            members = uiState.members,
+            selfClientId = uiState.selfClientId,
+          )
 
           Spacer(modifier = Modifier.height(14.dp))
 
@@ -397,15 +408,194 @@ fun AdminScreen(
                 }
               }
 
-              if (uiState.connectionStatus == ConnectionStatus.DISCONNECTED) {
-                TextButton(
-                  onClick = onReconnect,
-                  modifier = Modifier.align(Alignment.CenterHorizontally),
+              if (uiState.connectionStatus == ConnectionStatus.DISCONNECTED || uiState.isAutoReconnecting) {
+                Column(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
+                  if (uiState.isAutoReconnecting && uiState.reconnectAttempt > 0) {
+                    Text(
+                      text = stringResource(R.string.status_reconnecting_attempt, uiState.reconnectAttempt),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = WarningYellow,
+                    )
+                  }
+                  TextButton(
+                    onClick = onReconnect,
+                    modifier = Modifier.testTag("admin_reconnect_button"),
+                  ) {
+                    Text(
+                      text = stringResource(
+                        if (uiState.isAutoReconnecting) R.string.ptt_reconnect_now else R.string.ptt_reconnect
+                      ),
+                      color = ReceiveCyan,
+                      style = MaterialTheme.typography.labelLarge,
+                    )
+                  }
+                }
+              }
+            }
+          }
+
+          Spacer(modifier = Modifier.height(16.dp))
+
+          // Edit master/admin passcode card
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            color = CarbonSurface.copy(alpha = 0.95f),
+            border = BorderStroke(1.dp, ReceiveCyan.copy(alpha = 0.35f)),
+          ) {
+            Column(
+              modifier = Modifier.padding(20.dp),
+              verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Lock,
+                  contentDescription = null,
+                  tint = ReceiveCyan,
+                  modifier = Modifier.size(18.dp),
+                )
+                Text(
+                  text = stringResource(R.string.admin_master_section_title),
+                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                  color = TextPrimary,
+                )
+              }
+
+              CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                OutlinedTextField(
+                  value = uiState.newAdminCodeInput,
+                  onValueChange = onNewAdminCodeChanged,
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("admin_new_master_code_input"),
+                  singleLine = true,
+                  enabled = !uiState.isSavingAdminCode && uiState.connectionStatus == ConnectionStatus.CONNECTED,
+                  label = {
+                    Text(
+                      text = stringResource(R.string.admin_new_master_code_label),
+                      style = MaterialTheme.typography.labelMedium,
+                    )
+                  },
+                  placeholder = {
+                    Text(
+                      text = stringResource(R.string.admin_new_code_placeholder),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = TextMuted,
+                      textAlign = TextAlign.Center,
+                      modifier = Modifier.fillMaxWidth(),
+                    )
+                  },
+                  textStyle = TextStyle(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary,
+                    letterSpacing = 3.sp,
+                    textAlign = TextAlign.Center,
+                  ),
+                  keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Number,
+                    imeAction = ImeAction.Done,
+                  ),
+                  keyboardActions = KeyboardActions(
+                    onDone = { onSaveNewAdminCode() },
+                  ),
+                  shape = RoundedCornerShape(14.dp),
+                  colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = ReceiveCyan,
+                    unfocusedBorderColor = BevelStrong,
+                    focusedContainerColor = CarbonElevated,
+                    unfocusedContainerColor = CarbonElevated,
+                    focusedLabelColor = ReceiveCyan,
+                    unfocusedLabelColor = TextSecondary,
+                    cursorColor = ReceiveCyan,
+                  ),
+                )
+              }
+
+              AnimatedVisibility(
+                visible = uiState.adminCodeMessage != null,
+                enter = fadeIn(),
+                exit = fadeOut(),
+              ) {
+                val isErr = uiState.adminCodeMessageIsError
+                Surface(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("admin_master_status_message"),
+                  shape = RoundedCornerShape(12.dp),
+                  color = if (isErr) AlertRedDeep.copy(alpha = 0.8f) else SignalGreenDim.copy(alpha = 0.75f),
+                  border = BorderStroke(
+                    1.dp,
+                    if (isErr) AlertRed.copy(alpha = 0.5f) else SignalGreen.copy(alpha = 0.55f),
+                  ),
+                ) {
+                  Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    Icon(
+                      imageVector = if (isErr) {
+                        Icons.Rounded.ErrorOutline
+                      } else {
+                        Icons.Rounded.CheckCircleOutline
+                      },
+                      contentDescription = null,
+                      tint = if (isErr) AlertRed else SignalGreen,
+                      modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                      text = uiState.adminCodeMessage.orEmpty(),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = TextPrimary,
+                    )
+                  }
+                }
+              }
+
+              Button(
+                onClick = onSaveNewAdminCode,
+                enabled = !uiState.isSavingAdminCode && uiState.connectionStatus == ConnectionStatus.CONNECTED,
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(52.dp)
+                  .testTag("admin_save_master_button"),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                  containerColor = ReceiveCyan,
+                  contentColor = CarbonBg,
+                  disabledContainerColor = CarbonHigh,
+                  disabledContentColor = TextMuted,
+                ),
+              ) {
+                if (uiState.isSavingAdminCode) {
+                  CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp),
+                    strokeWidth = 2.5.dp,
+                    color = CarbonBg,
+                  )
+                  Spacer(modifier = Modifier.width(10.dp))
                   Text(
-                    text = stringResource(R.string.ptt_reconnect),
-                    color = ReceiveCyan,
+                    text = stringResource(R.string.admin_saving),
                     style = MaterialTheme.typography.labelLarge,
+                  )
+                } else {
+                  Icon(
+                    imageVector = Icons.Rounded.Save,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                  )
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Text(
+                    text = stringResource(R.string.admin_save_master),
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                   )
                 }
               }

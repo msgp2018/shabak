@@ -81,6 +81,7 @@ class MainActivity : ComponentActivity() {
                   if (granted) {
                     viewModel.onMicPermissionMissing(false)
                   }
+                  viewModel.onAppResumed()
                 }
                 else -> Unit
               }
@@ -89,6 +90,11 @@ class MainActivity : ComponentActivity() {
             onDispose {
               lifecycleOwner.lifecycle.removeObserver(observer)
             }
+          }
+
+          // Pre-warm server while user is on the login screen so sign-in is instant
+          LaunchedEffect(Unit) {
+            viewModel.preWarmServer()
           }
 
           // Prompt for microphone permission smoothly when entering the PTT radio screen
@@ -122,6 +128,8 @@ class MainActivity : ComponentActivity() {
               uiState = uiState,
               onNewCodeChanged = viewModel::onNewCodeInputChanged,
               onSaveNewCode = viewModel::saveNewUserCode,
+              onNewAdminCodeChanged = viewModel::onNewAdminCodeInputChanged,
+              onSaveNewAdminCode = viewModel::saveNewAdminCode,
               onReconnect = viewModel::reconnect,
               onLogout = viewModel::logoutToLogin,
             )

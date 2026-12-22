@@ -49,14 +49,29 @@
     <string name="admin_title">پنل مدیریت</string>
     <string name="admin_subtitle">مدیریت کد ورود عادی و وضعیت لحظه‌ای اتاق</string>
     <string name="admin_online_label">کاربران آنلاین هم‌اکنون</string>
-    <string name="admin_fixed_notice">کد مادر ثابت است و با تغییر کد عادی، همه کاربران فعلی فوراً خارج می‌شوند.</string>
+    <string name="admin_fixed_notice">با تغییر کد عادی، همه کاربران فعلی فوراً خارج می‌شوند. کد مادر نیز در پایین همین صفحه قابل تغییر است.</string>
     <string name="admin_new_code_label">کد عادی جدید</string>
     <string name="admin_new_code_placeholder">عدد جدید (۴ تا ۱۲ رقم)</string>
     <string name="admin_save">ذخیره و اعمال فوری</string>
+    <string name="admin_master_section_title">تغییر رمز مادر (مدیریت)</string>
+    <string name="admin_new_master_code_label">رمز مادر جدید</string>
+    <string name="admin_save_master">ذخیره رمز مادر جدید</string>
     <string name="admin_saving">در حال اعمال...</string>
     <string name="admin_save_success">کد عادی با موفقیت ذخیره شد</string>
     <string name="admin_error_invalid_format">کد باید بین ۴ تا ۱۲ رقم عددی باشد</string>
     <string name="admin_error_disconnected">ارتباط با سرور قطع است. لطفاً دوباره وارد شوید.</string>
     <string name="admin_logout">خروج</string>
     <string name="cd_admin_back">بازگشت و خروج</string>
+
+    <!-- Auto-reconnect & per-person status -->
+    <string name="status_reconnecting_attempt">تلاش برای اتصال مجدد... (%1$d)</string>
+    <string name="ptt_reconnect_now">تلاش فوری</string>
+    <string name="members_title">وضعیت اتصال افراد</string>
+    <string name="members_empty">در حال حاضر کاربری متصل نیست</string>
+    <string name="members_you_tag">شما</string>
+    <string name="member_status_online">آنلاین</string>
+    <string name="member_status_talking">در حال صحبت</string>
+    <string name="member_status_reconnecting">در حال اتصال مجدد</string>
+    <string name="member_status_offline">قطع</string>
+    <string name="cd_open_members">نمایش وضعیت اتصال افراد</string>
 </resources>

@@ -1,179 +1,375 @@
 package com.example.audio
 
+import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
+import android.media.ToneGenerator
+import android.os.Build
+import android.os.Process
+import android.os.VibrationAttributes
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.util.Log
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
 import kotlin.random.Random
 
 /**
- * Synthesizes authentic tactical handheld walkie-talkie audio cues (MDC-style TX chirp,
- * classic dual-tone roger beep with subtle squelch tail, RX carrier-open tick, and
- * descending error alert) using PCM16 [AudioTrack] on USAGE_MEDIA so sounds are crisp
- * and unmistakable on every Android device.
+ * Deterministic, ultra-loud walkie-talkie sound & haptic engine.
+ *
+ * Uses direct in-memory 44.1 kHz PCM16 [AudioTrack.MODE_STREAM] (zero SoundPool, zero disk I/O,
+ * zero MODE_STATIC truncation bugs) so every chirp, Roger Beep, and alarm rings out clearly on
+ * every Android device.
  */
-class TacticalTonePlayer {
+class TacticalTonePlayer(context: Context) {
+  private val appContext = context.applicationContext
+  private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
   private val executor = Executors.newSingleThreadExecutor { r ->
-    Thread(r, "PTT-TonePlayer").apply { isDaemon = true }
-  }
-
-  @Volatile private var released = false
-
-  private val txStartPcm: ShortArray by lazy { buildTxStartChirp() }
-  private val txStopPcm: ShortArray by lazy { buildRogerBeepWithSquelch() }
-  private val rxStartPcm: ShortArray by lazy { buildRxOpenChirp() }
-  private val disconnectPcm: ShortArray by lazy { buildDisconnectAlarm() }
-  private val confirmPcm: ShortArray by lazy { buildConfirmChime() }
-
-  fun playTxStart() {
-    playPcm(txStartPcm)
-  }
-
-  fun playTxStop() {
-    playPcm(txStopPcm)
-  }
-
-  fun playRxStart() {
-    playPcm(rxStartPcm)
-  }
-
-  fun playDisconnectError() {
-    playPcm(disconnectPcm)
-  }
-
-  fun playConfirm() {
-    playPcm(confirmPcm)
-  }
-
-  private fun playPcm(samples: ShortArray) {
-    if (released || samples.isEmpty()) return
-    try {
-      executor.execute {
-        if (released) return@execute
-        var track: AudioTrack? = null
-        try {
-          val byteSize = samples.size * 2
-          val attrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-            .build()
-
-          val format = AudioFormat.Builder()
-            .setSampleRate(SAMPLE_RATE)
-            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-            .build()
-
-          track = AudioTrack.Builder()
-            .setAudioAttributes(attrs)
-            .setAudioFormat(format)
-            .setBufferSizeInBytes(byteSize)
-            .setTransferMode(AudioTrack.MODE_STATIC)
-            .build()
-
-          if (track.state != AudioTrack.STATE_INITIALIZED) {
-            track.release()
-            return@execute
-          }
-
-          track.write(samples, 0, samples.size)
-          track.play()
-
-          val durationMs = (samples.size * 1000L / SAMPLE_RATE) + 45L
-          Thread.sleep(durationMs)
-        } catch (e: Exception) {
-          Log.w(TAG, "Tone playback failed", e)
-        } finally {
-          try {
-            track?.stop()
-          } catch (_: Exception) {
-          }
-          try {
-            track?.release()
-          } catch (_: Exception) {
-          }
-        }
-      }
-    } catch (_: Exception) {
+    Thread(r, "PTT-TonePlayer").apply {
+      isDaemon = true
+      priority = Thread.MAX_PRIORITY
     }
   }
 
-  // Iconic rapid ascending tactical handheld PTT chirp ("permit-to-talk")
+  private val playSeq = AtomicInteger(0)
+  @Volatile private var released = false
+
+  // Pre-rendered in memory for instant zero-lag playback
+  private val txStartPcm = buildTxStartChirp()
+  private val txStopPcm = buildRogerBeep()
+  private val rxStartPcm = buildRxIncomingChime()
+  private val errorAlarmPcm = buildDisconnectAlarm()
+  private val confirmPcm = buildConfirmChime()
+
+  private val vibrator: Vibrator? = run {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        appContext.getSystemService(VibratorManager::class.java)?.defaultVibrator
+      } else {
+        @Suppress("DEPRECATION")
+        appContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "Vibrator service unavailable", e)
+      null
+    }
+  }
+
+  fun playTxStart() {
+    enqueueCue(txStartPcm, isAlarm = false, fallbackTone = ToneGenerator.TONE_PROP_BEEP, fallbackMs = 110)
+  }
+
+  fun playTxStop() {
+    enqueueCue(txStopPcm, isAlarm = false, fallbackTone = ToneGenerator.TONE_PROP_ACK, fallbackMs = 140)
+  }
+
+  fun playRxStart() {
+    enqueueCue(rxStartPcm, isAlarm = false, fallbackTone = ToneGenerator.TONE_SUP_PIP, fallbackMs = 95)
+  }
+
+  fun playDisconnectError() {
+    enqueueCue(errorAlarmPcm, isAlarm = true, fallbackTone = ToneGenerator.TONE_PROP_NACK, fallbackMs = 300)
+  }
+
+  fun playConfirm() {
+    enqueueCue(confirmPcm, isAlarm = false, fallbackTone = ToneGenerator.TONE_PROP_ACK, fallbackMs = 110)
+  }
+
+  private fun enqueueCue(
+    samples: ShortArray,
+    isAlarm: Boolean,
+    fallbackTone: Int,
+    fallbackMs: Int,
+  ) {
+    if (released) return
+    val seq = playSeq.incrementAndGet()
+    executor.execute {
+      if (released || seq != playSeq.get()) return@execute
+      val played = playPcmBlocking(samples, isAlarm, seq)
+      if (!played && !released && seq == playSeq.get()) {
+        playFallback(fallbackTone, fallbackMs)
+      }
+    }
+  }
+
+  private fun playPcmBlocking(samples: ShortArray, isAlarm: Boolean, seq: Int): Boolean {
+    val pcmBytes = samples.size * 2
+    val minBuf = AudioTrack.getMinBufferSize(
+      SAMPLE_RATE,
+      AudioFormat.CHANNEL_OUT_MONO,
+      AudioFormat.ENCODING_PCM_16BIT,
+    ).coerceAtLeast(2048)
+
+    // Use STREAM_MEDIA by default so cues share the radio volume slider.
+    // If media volume is 0 and this is a disconnect alarm, escalate to USAGE_ALARM so it's audible.
+    val musicVol = try {
+      audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+    } catch (_: Exception) {
+      1
+    }
+    val usage = if (isAlarm && musicVol == 0) {
+      AudioAttributes.USAGE_ALARM
+    } else {
+      AudioAttributes.USAGE_MEDIA
+    }
+
+    val attrs = AudioAttributes.Builder()
+      .setUsage(usage)
+      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+      .build()
+
+    val format = AudioFormat.Builder()
+      .setSampleRate(SAMPLE_RATE)
+      .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+      .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+      .build()
+
+    val bufferSize = maxOf(minBuf, pcmBytes)
+    val track = try {
+      AudioTrack.Builder()
+        .setAudioAttributes(attrs)
+        .setAudioFormat(format)
+        .setBufferSizeInBytes(bufferSize)
+        .setTransferMode(AudioTrack.MODE_STREAM)
+        .build()
+    } catch (e: Exception) {
+      Log.w(TAG, "AudioTrack init failed for tone", e)
+      return false
+    }
+
+    return try {
+      Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+      track.setVolume(1.0f)
+      track.play()
+
+      var offset = 0
+      val chunkSize = 2048
+      while (offset < samples.size && !released && seq == playSeq.get()) {
+        val count = minOf(chunkSize, samples.size - offset)
+        val written = track.write(samples, offset, count, AudioTrack.WRITE_BLOCKING)
+        if (written <= 0) break
+        offset += written
+      }
+
+      // Wait until the hardware DAC actually finishes playing the full cue (or is superseded)
+      val durationMs = (samples.size * 1000L) / SAMPLE_RATE
+      val deadlineMs = System.currentTimeMillis() + durationMs + 150L
+      while (!released && seq == playSeq.get() && System.currentTimeMillis() < deadlineMs) {
+        val playedFrames = try {
+          track.playbackHeadPosition
+        } catch (_: IllegalStateException) {
+          break
+        }
+        if (playedFrames >= samples.size) break
+        try {
+          Thread.sleep(20L)
+        } catch (_: InterruptedException) {
+          break
+        }
+      }
+      true
+    } catch (e: Exception) {
+      Log.w(TAG, "Tone playback error", e)
+      false
+    } finally {
+      try {
+        track.stop()
+      } catch (_: IllegalStateException) {
+      }
+      try {
+        track.release()
+      } catch (_: Exception) {
+      }
+    }
+  }
+
+  private fun playFallback(toneType: Int, durationMs: Int) {
+    var tg: ToneGenerator? = null
+    try {
+      tg = ToneGenerator(AudioManager.STREAM_MUSIC, 100)
+      tg.startTone(toneType, durationMs)
+      Thread.sleep((durationMs + 40).toLong())
+    } catch (e: Exception) {
+      Log.w(TAG, "Fallback ToneGenerator failed", e)
+    } finally {
+      try {
+        tg?.release()
+      } catch (_: Exception) {
+      }
+    }
+  }
+
+  fun vibrateTxStart() {
+    vibrateOneShot(durationMs = 55L, amplitude = 220, isIncoming = false)
+  }
+
+  fun vibrateTxStop() {
+    vibrateOneShot(durationMs = 30L, amplitude = 140, isIncoming = false)
+  }
+
+  fun vibrateRxStart() {
+    val timings = longArrayOf(0L, 45L, 50L, 75L)
+    val amplitudes = intArrayOf(0, 185, 0, 235)
+    vibrateWaveform(timings = timings, amplitudes = amplitudes)
+  }
+
+  private fun vibrateOneShot(durationMs: Long, amplitude: Int, isIncoming: Boolean) {
+    val v = vibrator ?: return
+    if (released || !v.hasVibrator()) return
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val amp = if (v.hasAmplitudeControl()) amplitude else VibrationEffect.DEFAULT_AMPLITUDE
+        val effect = VibrationEffect.createOneShot(durationMs, amp)
+        dispatchVibration(v, effect, isIncoming)
+      } else {
+        @Suppress("DEPRECATION")
+        v.vibrate(durationMs)
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "One-shot vibration failed", e)
+    }
+  }
+
+  private fun vibrateWaveform(timings: LongArray, amplitudes: IntArray) {
+    val v = vibrator ?: return
+    if (released || !v.hasVibrator()) return
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val effect = if (v.hasAmplitudeControl()) {
+          VibrationEffect.createWaveform(timings, amplitudes, -1)
+        } else {
+          VibrationEffect.createWaveform(timings, -1)
+        }
+        dispatchVibration(v, effect, isIncoming = true)
+      } else {
+        @Suppress("DEPRECATION")
+        v.vibrate(timings, -1)
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "Waveform vibration failed", e)
+    }
+  }
+
+  private fun dispatchVibration(v: Vibrator, effect: VibrationEffect, isIncoming: Boolean) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val usage = if (isIncoming) {
+        VibrationAttributes.USAGE_COMMUNICATION_REQUEST
+      } else {
+        VibrationAttributes.USAGE_TOUCH
+      }
+      v.vibrate(effect, VibrationAttributes.createForUsage(usage))
+    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val usage = if (isIncoming) {
+        AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT
+      } else {
+        AudioAttributes.USAGE_ASSISTANCE_SONIFICATION
+      }
+      val attrs = AudioAttributes.Builder()
+        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+        .setUsage(usage)
+        .build()
+      @Suppress("DEPRECATION")
+      v.vibrate(effect, attrs)
+    }
+  }
+
+  // Polished classic ascending triple tactical PTT chirp (crisp, melodic, unmistakable)
   private fun buildTxStartChirp(): ShortArray {
-    val parts = listOf(
-      toneSegment(freqHz = 980.0, durationMs = 26, gain = 0.50),
-      silenceSegment(8),
-      toneSegment(freqHz = 1480.0, durationMs = 26, gain = 0.56),
-      silenceSegment(8),
-      toneSegment(freqHz = 1975.0, durationMs = 36, gain = 0.62),
-      squelchSegment(durationMs = 24, gain = 0.14),
+    return concat(
+      listOf(
+        toneSegment(freqHz = 1318.5, durationMs = 40, gain = 0.88),
+        silenceSegment(14),
+        toneSegment(freqHz = 1760.0, durationMs = 40, gain = 0.92),
+        silenceSegment(14),
+        toneSegment(freqHz = 2093.0, durationMs = 68, gain = 0.94, bellDecay = true),
+        silenceSegment(55),
+      )
     )
-    return concat(parts)
   }
 
-  // Classic dual-tone walkie-talkie Roger Beep + soft radio squelch tail
-  private fun buildRogerBeepWithSquelch(): ShortArray {
-    val parts = listOf(
-      squelchSegment(durationMs = 18, gain = 0.12),
-      toneSegment(freqHz = 1520.0, durationMs = 46, gain = 0.52),
-      silenceSegment(16),
-      toneSegment(freqHz = 1040.0, durationMs = 82, gain = 0.50),
-      squelchSegment(durationMs = 95, gain = 0.18, decay = true),
+  // Iconic melodic two-tone walkie-talkie Roger Beep + silky short squelch tail
+  private fun buildRogerBeep(): ShortArray {
+    return concat(
+      listOf(
+        toneSegment(freqHz = 1760.0, durationMs = 62, gain = 0.92),
+        silenceSegment(18),
+        toneSegment(freqHz = 1318.5, durationMs = 110, gain = 0.90, bellDecay = true),
+        squelchSegment(durationMs = 58, gain = 0.22, decay = true),
+        silenceSegment(55),
+      )
     )
-    return concat(parts)
   }
 
-  // Subtle carrier-open radio chirp so everyone immediately knows someone started talking
-  private fun buildRxOpenChirp(): ShortArray {
-    val parts = listOf(
-      squelchSegment(durationMs = 22, gain = 0.14),
-      toneSegment(freqHz = 1160.0, durationMs = 32, gain = 0.36),
+  // Pretty crystal double-pip alert whenever another person starts transmitting
+  private fun buildRxIncomingChime(): ShortArray {
+    return concat(
+      listOf(
+        toneSegment(freqHz = 1174.7, durationMs = 52, gain = 0.88),
+        silenceSegment(20),
+        toneSegment(freqHz = 1568.0, durationMs = 82, gain = 0.92, bellDecay = true),
+        silenceSegment(45),
+      )
     )
-    return concat(parts)
   }
 
-  // Unmistakable descending triple tactical disconnect / kicked alert
+  // Distinct melodic triple descending tactical disconnect / error alarm
   private fun buildDisconnectAlarm(): ShortArray {
-    val parts = listOf(
-      toneSegment(freqHz = 880.0, durationMs = 105, gain = 0.58),
-      silenceSegment(35),
-      toneSegment(freqHz = 659.0, durationMs = 105, gain = 0.58),
-      silenceSegment(35),
-      toneSegment(freqHz = 466.0, durationMs = 175, gain = 0.60),
+    return concat(
+      listOf(
+        toneSegment(freqHz = 987.8, durationMs = 120, gain = 0.94),
+        silenceSegment(36),
+        toneSegment(freqHz = 659.3, durationMs = 120, gain = 0.94),
+        silenceSegment(36),
+        toneSegment(freqHz = 493.9, durationMs = 210, gain = 0.94, bellDecay = true),
+        silenceSegment(70),
+      )
     )
-    return concat(parts)
   }
 
-  // Crisp ascending confirmation chime for admin passcode save
+  // Uplifting crystal double chime for connected / saved confirmation
   private fun buildConfirmChime(): ShortArray {
-    val parts = listOf(
-      toneSegment(freqHz = 1046.5, durationMs = 55, gain = 0.45),
-      silenceSegment(22),
-      toneSegment(freqHz = 1396.9, durationMs = 85, gain = 0.48),
+    return concat(
+      listOf(
+        toneSegment(freqHz = 1046.5, durationMs = 65, gain = 0.86),
+        silenceSegment(24),
+        toneSegment(freqHz = 1568.0, durationMs = 115, gain = 0.90, bellDecay = true),
+        silenceSegment(55),
+      )
     )
-    return concat(parts)
   }
 
-  private fun toneSegment(freqHz: Double, durationMs: Int, gain: Double): ShortArray {
+  private fun toneSegment(
+    freqHz: Double,
+    durationMs: Int,
+    gain: Double,
+    bellDecay: Boolean = false,
+  ): ShortArray {
     val count = SAMPLE_RATE * durationMs / 1000
     val out = ShortArray(count)
-    val fadeSamples = (SAMPLE_RATE * 0.004).toInt().coerceAtLeast(1) // 4ms click-free fade
+    val attackSamples = (SAMPLE_RATE * 0.004).toInt().coerceAtLeast(1)
+    val releaseSamples = (SAMPLE_RATE * 0.012).toInt().coerceAtLeast(1)
 
     for (i in 0 until count) {
       val t = i.toDouble() / SAMPLE_RATE
+      val progress = i.toDouble() / count.coerceAtLeast(1)
+      // Rich bell-like harmonic stack makes the chirp sound crisp & loud on phone speakers
       val fundamental = sin(2.0 * PI * freqHz * t)
-      // Touch of 2nd harmonic for crisp radio speaker presence
-      val harmonic = 0.16 * sin(2.0 * PI * freqHz * 2.0 * t)
-      val env = when {
-        i < fadeSamples -> i.toDouble() / fadeSamples
-        i > count - fadeSamples -> (count - i).toDouble() / fadeSamples
+      val h2 = 0.28 * sin(2.0 * PI * freqHz * 2.0 * t)
+      val h3 = 0.12 * sin(2.0 * PI * freqHz * 3.0 * t)
+      val edgeEnv = when {
+        i < attackSamples -> i.toDouble() / attackSamples
+        i > count - releaseSamples -> (count - i).toDouble() / releaseSamples
         else -> 1.0
       }
-      val v = (fundamental + harmonic) * gain * env * 32767.0
+      val decayEnv = if (bellDecay) exp(-2.2 * progress) else 1.0
+      val v = (fundamental + h2 + h3) * 0.72 * gain * edgeEnv * decayEnv * 32767.0
       out[i] = v.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
     }
     return out
@@ -182,15 +378,14 @@ class TacticalTonePlayer {
   private fun squelchSegment(durationMs: Int, gain: Double, decay: Boolean = false): ShortArray {
     val count = SAMPLE_RATE * durationMs / 1000
     val out = ShortArray(count)
-    val rng = Random(42)
+    val rng = Random(2026)
     var prev = 0.0
     for (i in 0 until count) {
       val raw = rng.nextDouble(-1.0, 1.0)
-      // Simple band-limiting filter so static sounds like authentic VHF squelch, not harsh hiss
-      val filtered = (raw * 0.42) + (prev * 0.58)
+      val filtered = (raw * 0.34) + (prev * 0.66)
       prev = filtered
       val progress = i.toDouble() / count.coerceAtLeast(1)
-      val env = if (decay) exp(-3.5 * progress) else (1.0 - progress * 0.35)
+      val env = if (decay) exp(-3.8 * progress) else (1.0 - progress * 0.3)
       val v = filtered * gain * env * 32767.0
       out[i] = v.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
     }
@@ -214,11 +409,12 @@ class TacticalTonePlayer {
 
   fun release() {
     released = true
+    playSeq.incrementAndGet()
     executor.shutdownNow()
   }
 
   companion object {
     private const val TAG = "TacticalTonePlayer"
-    private const val SAMPLE_RATE = 16000
+    private const val SAMPLE_RATE = 44100
   }
 }
