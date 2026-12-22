@@ -1,5 +1,6 @@
 package com.example.network
 
+import android.os.SystemClock
 import android.util.Log
 import okhttp3.Call
 import okhttp3.Callback
@@ -12,9 +13,15 @@ import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.io.IOException
+import java.net.InetAddress
+import java.net.Socket
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.SocketFactory
+import kotlin.math.roundToInt
 
 enum class UserRole {
   USER,
@@ -59,6 +66,7 @@ sealed interface RadioSocketEvent {
   data class SenderStopped(val senderId: Int) : RadioSocketEvent
   data class UserCodeUpdated(val ok: Boolean, val message: String) : RadioSocketEvent
   data class AdminCodeUpdated(val ok: Boolean, val newCode: String, val message: String) : RadioSocketEvent
+  data class ConnectionQualityUpdated(val percent: Int, val rttMs: Int) : RadioSocketEvent
   data class Disconnected(val unexpected: Boolean, val reason: String) : RadioSocketEvent
 }
 
@@ -66,12 +74,19 @@ class RadioSocketClient(
   private val onEvent: (RadioSocketEvent) -> Unit,
 ) {
   private val client = OkHttpClient.Builder()
+    .socketFactory(NoDelaySocketFactory())
     .connectTimeout(25, TimeUnit.SECONDS)
     .readTimeout(0, TimeUnit.MILLISECONDS)
     .writeTimeout(15, TimeUnit.SECONDS)
     .pingInterval(12, TimeUnit.SECONDS)
     .retryOnConnectionFailure(true)
     .build()
+
+  private val pingExecutor = Executors.newSingleThreadScheduledExecutor { r ->
+    Thread(r, "PTT-RttProbe").apply { isDaemon = true }
+  }
+  @Volatile private var pingFuture: ScheduledFuture<*>? = null
+  @Volatile private var smoothedRttMs: Double? = null
 
   @Volatile private var webSocket: WebSocket? = null
   private val closedIntentionally = AtomicBoolean(false)
@@ -218,6 +233,7 @@ class RadioSocketClient(
         val clientId = json.optInt("clientId", 0)
         val onlineCount = json.optInt("onlineCount", 0)
         val members = parseMembers(json)
+        startRttProbe()
         onEvent(
           RadioSocketEvent.Authenticated(
             role = role,
@@ -226,6 +242,23 @@ class RadioSocketClient(
             members = members,
           )
         )
+      }
+
+      "pong" -> {
+        val sentTs = json.optLong("clientTs", -1L)
+        if (sentTs > 0L) {
+          val sampleRtt = (SystemClock.elapsedRealtime() - sentTs).coerceAtLeast(1L).toDouble()
+          val prev = smoothedRttMs
+          val smoothed = if (prev == null) sampleRtt else (prev * 0.4 + sampleRtt * 0.6)
+          smoothedRttMs = smoothed
+          val rttInt = smoothed.roundToInt()
+          onEvent(
+            RadioSocketEvent.ConnectionQualityUpdated(
+              percent = rttToQualityPercent(rttInt),
+              rttMs = rttInt,
+            )
+          )
+        }
       }
 
       "auth_error" -> {
@@ -338,6 +371,7 @@ class RadioSocketClient(
   }
 
   private fun disconnectInternal(intentional: Boolean, sendLogoutFrame: Boolean) {
+    stopRttProbe()
     closedIntentionally.set(intentional)
     val ws = webSocket
     webSocket = null
@@ -353,15 +387,85 @@ class RadioSocketClient(
     }
   }
 
+  private fun startRttProbe() {
+    stopRttProbe()
+    smoothedRttMs = null
+    sendRttPing()
+    pingFuture = pingExecutor.scheduleWithFixedDelay(
+      { sendRttPing() },
+      RTT_PING_INTERVAL_MS,
+      RTT_PING_INTERVAL_MS,
+      TimeUnit.MILLISECONDS,
+    )
+  }
+
+  private fun stopRttProbe() {
+    pingFuture?.cancel(false)
+    pingFuture = null
+    smoothedRttMs = null
+  }
+
+  private fun sendRttPing() {
+    val ws = webSocket ?: return
+    try {
+      val payload = JSONObject()
+        .put("type", "ping")
+        .put("clientTs", SystemClock.elapsedRealtime())
+        .toString()
+      ws.send(payload)
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun rttToQualityPercent(rttMs: Int): Int {
+    return when {
+      rttMs <= 60 -> 100
+      rttMs <= 150 -> (100 - ((rttMs - 60) * 15f / 90f)).roundToInt()
+      rttMs <= 300 -> (85 - ((rttMs - 150) * 20f / 150f)).roundToInt()
+      rttMs <= 550 -> (65 - ((rttMs - 300) * 25f / 250f)).roundToInt()
+      rttMs <= 900 -> (40 - ((rttMs - 550) * 20f / 350f)).roundToInt()
+      rttMs <= 1800 -> (20 - ((rttMs - 900) * 15f / 900f)).roundToInt()
+      else -> 0
+    }.coerceIn(0, 100)
+  }
+
   fun shutdown() {
     disconnect(intentional = true, sendLogoutFrame = true)
+    pingExecutor.shutdownNow()
     client.dispatcher.executorService.shutdown()
+  }
+
+  private class NoDelaySocketFactory : SocketFactory() {
+    private val delegate: SocketFactory = getDefault()
+
+    private fun configure(socket: Socket): Socket {
+      try {
+        socket.tcpNoDelay = true
+      } catch (_: Exception) {
+      }
+      return socket
+    }
+
+    override fun createSocket(): Socket = configure(delegate.createSocket())
+    override fun createSocket(host: String, port: Int): Socket =
+      configure(delegate.createSocket(host, port))
+    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+      configure(delegate.createSocket(host, port, localHost, localPort))
+    override fun createSocket(host: InetAddress, port: Int): Socket =
+      configure(delegate.createSocket(host, port))
+    override fun createSocket(
+      address: InetAddress,
+      port: Int,
+      localAddress: InetAddress,
+      localPort: Int,
+    ): Socket = configure(delegate.createSocket(address, port, localAddress, localPort))
   }
 
   companion object {
     private const val TAG = "RadioSocketClient"
     private const val HEADER_BYTES = 4
-    private const val MAX_SEND_QUEUE_BYTES = 4096L
+    private const val MAX_SEND_QUEUE_BYTES = 2048L // ~12 compressed ADPCM frames (240ms cap)
+    private const val RTT_PING_INTERVAL_MS = 2_500L
     private const val CLOSE_AUTH_INVALID = 4003
     private const val CLOSE_CODE_CHANGED = 4004
     private const val CLOSE_REPLACED_SESSION = 4005

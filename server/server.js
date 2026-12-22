@@ -64,9 +64,15 @@ function ensureParentDir(filePath) {
   }
 }
 
+function hashHex(value) {
+  return crypto.createHash('sha256').update(String(value), 'utf8').digest('hex');
+}
+
 function loadConfig() {
   let userCode = DEFAULT_USER_CODE;
   let adminCode = DEFAULT_ADMIN_CODE;
+  let revokedUserCodeHashes = [];
+  let revokedAdminCodeHashes = [];
   try {
     if (fs.existsSync(DATA_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
@@ -76,12 +82,23 @@ function loadConfig() {
       if (parsed && typeof parsed.adminCode === 'string' && CODE_REGEX.test(parsed.adminCode)) {
         adminCode = parsed.adminCode;
       }
-      console.log('[config] Loaded persisted codes from disk.');
+      if (parsed && Array.isArray(parsed.revokedUserCodeHashes)) {
+        revokedUserCodeHashes = parsed.revokedUserCodeHashes.filter((h) => typeof h === 'string');
+      }
+      if (parsed && Array.isArray(parsed.revokedAdminCodeHashes)) {
+        revokedAdminCodeHashes = parsed.revokedAdminCodeHashes.filter((h) => typeof h === 'string');
+      }
+      console.log('[config] Loaded persisted codes and revocation lists from disk.');
     }
   } catch (err) {
     console.warn('[config] Failed to read config file, falling back to defaults:', err.message);
   }
-  return { userCode, adminCode };
+  return {
+    userCode,
+    adminCode,
+    revokedUserCodeHashes: new Set(revokedUserCodeHashes),
+    revokedAdminCodeHashes: new Set(revokedAdminCodeHashes),
+  };
 }
 
 function persistConfig(userCode, adminCode) {
@@ -91,6 +108,8 @@ function persistConfig(userCode, adminCode) {
     {
       userCode,
       adminCode,
+      revokedUserCodeHashes: Array.from(revokedUserCodeHashes),
+      revokedAdminCodeHashes: Array.from(revokedAdminCodeHashes),
       updatedAt: new Date().toISOString(),
     },
     null,
@@ -103,6 +122,8 @@ function persistConfig(userCode, adminCode) {
 const initialConfig = loadConfig();
 let currentUserCode = initialConfig.userCode;
 let currentAdminCode = initialConfig.adminCode;
+const revokedUserCodeHashes = initialConfig.revokedUserCodeHashes;
+const revokedAdminCodeHashes = initialConfig.revokedAdminCodeHashes;
 
 try {
   if (!fs.existsSync(DATA_FILE)) {
@@ -378,6 +399,35 @@ function kickAllUsersForCodeChange() {
   return targets.length;
 }
 
+function kickOtherAdminsForMasterCodeChange(exceptWs) {
+  const kickPayload = JSON.stringify({
+    type: 'force_logout',
+    reason: 'admin_code_changed',
+    message: 'کد مادر تغییر کرد. لطفاً با کد جدید وارد شوید.',
+  });
+  let kicked = 0;
+  for (const client of Array.from(allClients)) {
+    if (client.role === 'admin' && client !== exceptWs) {
+      client.authenticated = false;
+      allClients.delete(client);
+      try {
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(kickPayload, { binary: false });
+        }
+        client.close(CLOSE_CODE_CHANGED, 'Admin passcode changed');
+      } catch {
+        try {
+          client.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      kicked++;
+    }
+  }
+  return kicked;
+}
+
 function broadcastAudioFrame(sender, pcmBuffer) {
   if (
     pcmBuffer.length === 0 ||
@@ -512,9 +562,10 @@ wss.on('connection', (ws, req) => {
       const code = msg.code.trim();
       const rawDeviceId = typeof msg.deviceId === 'string' ? msg.deviceId.trim() : '';
       const deviceId = /^[a-zA-Z0-9_-]{8,64}$/.test(rawDeviceId) ? rawDeviceId : null;
+      const attemptHash = hashHex(code);
       clearTimeout(authTimer);
 
-      if (code.length > 0 && safeCodeEquals(code, currentAdminCode)) {
+      if (code.length > 0 && safeCodeEquals(code, currentAdminCode) && !revokedAdminCodeHashes.has(attemptHash)) {
         clearFailedAttempts(ip);
         ws.authenticated = true;
         ws.role = 'admin';
@@ -533,7 +584,7 @@ wss.on('connection', (ws, req) => {
         return;
       }
 
-      if (code.length > 0 && safeCodeEquals(code, currentUserCode)) {
+      if (code.length > 0 && safeCodeEquals(code, currentUserCode) && !revokedUserCodeHashes.has(attemptHash)) {
         clearFailedAttempts(ip);
 
         // Replace stale connection from the exact same device so online count stays 100% accurate
@@ -582,14 +633,23 @@ wss.on('connection', (ws, req) => {
       }
 
       recordFailedAttempt(ip);
-      sendJson(ws, { type: 'auth_error', message: 'کد نامعتبر' });
-      ws.close(CLOSE_INVALID_CODE, 'Invalid code');
+      const isRevoked =
+        revokedAdminCodeHashes.has(attemptHash) || revokedUserCodeHashes.has(attemptHash);
+      sendJson(ws, {
+        type: 'auth_error',
+        message: isRevoked ? 'کد قبلی باطل شده است. کد جدید را وارد کنید.' : 'کد نامعتبر',
+      });
+      ws.close(CLOSE_INVALID_CODE, isRevoked ? 'Revoked code' : 'Invalid code');
       return;
     }
 
     // Authenticated control messages
     if (msg.type === 'ping') {
-      sendJson(ws, { type: 'pong', ts: Date.now() });
+      sendJson(ws, {
+        type: 'pong',
+        ts: Date.now(),
+        clientTs: typeof msg.clientTs === 'number' ? msg.clientTs : undefined,
+      });
       return;
     }
 
@@ -644,6 +704,17 @@ wss.on('connection', (ws, req) => {
         return;
       }
 
+      const newHash = hashHex(newCode);
+      if (revokedUserCodeHashes.has(newHash)) {
+        sendJson(ws, {
+          type: 'update_user_code_result',
+          ok: false,
+          message: 'این کد قبلاً استفاده و باطل شده است. کد جدیدتری انتخاب کنید.',
+        });
+        return;
+      }
+
+      revokedUserCodeHashes.add(hashHex(currentUserCode));
       currentUserCode = newCode;
       try {
         persistConfig(currentUserCode, currentAdminCode);
@@ -659,8 +730,8 @@ wss.on('connection', (ws, req) => {
         kickedCount,
         message:
           kickedCount > 0
-            ? `کد جدید ذخیره شد و ${kickedCount} کاربر قبلی خارج شدند`
-            : 'کد عادی جدید با موفقیت ذخیره شد',
+            ? `کد جدید ذخیره شد، کد قبلی باطل و ${kickedCount} کاربر قبلی خارج شدند`
+            : 'کد عادی جدید ذخیره و کد قبلی باطل شد',
       });
       console.log(`[admin] User passcode updated (kicked=${kickedCount})`);
       return;
@@ -695,6 +766,17 @@ wss.on('connection', (ws, req) => {
         return;
       }
 
+      const newAdminHash = hashHex(newCode);
+      if (revokedAdminCodeHashes.has(newAdminHash)) {
+        sendJson(ws, {
+          type: 'update_admin_code_result',
+          ok: false,
+          message: 'این رمز مادر قبلاً باطل شده است. رمز جدیدتری انتخاب کنید.',
+        });
+        return;
+      }
+
+      revokedAdminCodeHashes.add(hashHex(currentAdminCode));
       currentAdminCode = newCode;
       try {
         persistConfig(currentUserCode, currentAdminCode);
@@ -702,13 +784,19 @@ wss.on('connection', (ws, req) => {
         console.warn('[config] Failed to persist updated admin code:', err.message);
       }
 
+      const kickedAdmins = kickOtherAdminsForMasterCodeChange(ws);
+
       sendJson(ws, {
         type: 'update_admin_code_result',
         ok: true,
         newCode,
-        message: 'کد مادر جدید با موفقیت ذخیره شد',
+        kickedAdmins,
+        message:
+          kickedAdmins > 0
+            ? `کد مادر ذخیره شد، رمز قبلی باطل و ${kickedAdmins} نشست قبلی بسته شد`
+            : 'کد مادر جدید ذخیره و رمز قبلی برای همیشه باطل شد',
       });
-      console.log('[admin] Master passcode updated.');
+      console.log(`[admin] Master passcode updated (kickedAdmins=${kickedAdmins}).`);
     }
   });
 

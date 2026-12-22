@@ -33,10 +33,19 @@ class ServerPreferences(context: Context) {
     return generated
   }
 
+  fun isAlarmMuted(): Boolean {
+    return prefs.getBoolean(KEY_ALARM_MUTED, false)
+  }
+
+  fun setAlarmMuted(muted: Boolean) {
+    prefs.edit().putBoolean(KEY_ALARM_MUTED, muted).apply()
+  }
+
   companion object {
     private const val PREFS_NAME = "tactical_ptt_prefs"
     private const val KEY_SERVER_URL = "ws_server_url"
     private const val KEY_DEVICE_ID = "device_session_id"
+    private const val KEY_ALARM_MUTED = "alarm_sounds_muted"
     private const val LEGACY_PLACEHOLDER_URL = "wss://tactical-ptt-server.onrender.com"
 
     // Live Render.com WebSocket server URL

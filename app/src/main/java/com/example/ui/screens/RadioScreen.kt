@@ -45,6 +45,8 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.WifiOff
@@ -93,6 +95,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.ui.ConnectionStatus
 import com.example.ui.RadioUiState
+import com.example.ui.components.ConnectionQualityBadge
 import com.example.ui.components.ConnectionStatusPill
 import com.example.ui.components.MemberStatusStrip
 import com.example.ui.components.MembersBottomSheet
@@ -130,6 +133,7 @@ fun RadioScreen(
   onPttStart: () -> Unit,
   onPttStop: () -> Unit,
   onToggleMute: () -> Unit,
+  onToggleAlarmMute: () -> Unit,
   onReconnect: () -> Unit,
   onLogout: () -> Unit,
 ) {
@@ -310,7 +314,10 @@ fun RadioScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
           ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(
+              modifier = Modifier.weight(1f),
+              verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
               Text(
                 text = statusHeadline,
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
@@ -323,27 +330,38 @@ fun RadioScreen(
               )
             }
 
-            Surface(
-              shape = RoundedCornerShape(10.dp),
-              color = statusColor.copy(alpha = 0.16f),
-              border = BorderStroke(1.dp, statusColor.copy(alpha = 0.55f)),
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-              CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                Text(
-                  text = if (uiState.isTransmitting) {
-                    formatElapsed(uiState.txElapsedMs)
-                  } else {
-                    modeTag
-                  },
-                  style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp,
-                    letterSpacing = 1.2.sp,
-                  ),
-                  color = statusColor,
-                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                )
+              ConnectionQualityBadge(
+                percent = uiState.connectionQualityPercent,
+                pingMs = uiState.pingMs,
+                status = uiState.connectionStatus,
+              )
+
+              Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = statusColor.copy(alpha = 0.16f),
+                border = BorderStroke(1.dp, statusColor.copy(alpha = 0.55f)),
+              ) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                  Text(
+                    text = if (uiState.isTransmitting) {
+                      formatElapsed(uiState.txElapsedMs)
+                    } else {
+                      modeTag
+                    },
+                    style = MaterialTheme.typography.labelSmall.copy(
+                      fontFamily = JetBrainsMonoFontFamily,
+                      fontWeight = FontWeight.Bold,
+                      fontSize = 12.sp,
+                      letterSpacing = 1.2.sp,
+                    ),
+                    color = statusColor,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                  )
+                }
               }
             }
           }
@@ -512,67 +530,123 @@ fun RadioScreen(
         }
       }
 
-      // Bottom minimal hardware control bar
+      // Bottom minimal hardware control bar (Speaker Mute + Alarm Mute + Codec readout)
       Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
         color = CarbonSurface.copy(alpha = 0.92f),
         border = BorderStroke(1.dp, BevelLine),
       ) {
-        Row(
+        Column(
           modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 6.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.SpaceBetween,
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Surface(
+              onClick = onToggleAlarmMute,
+              modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .testTag("alarm_mute_toggle_button"),
+              shape = RoundedCornerShape(12.dp),
+              color = if (uiState.isAlarmMuted) AlertRedDeep else CarbonHigh,
+              border = BorderStroke(
+                1.dp,
+                if (uiState.isAlarmMuted) AlertRed.copy(alpha = 0.55f) else BevelLine,
+              ),
+            ) {
+              Row(
+                modifier = Modifier
+                  .padding(horizontal = 12.dp, vertical = 10.dp)
+                  .semantics {
+                    contentDescription = if (uiState.isAlarmMuted) "آلارم ساکت" else "آلارم فعال"
+                  },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+              ) {
+                Icon(
+                  imageVector = if (uiState.isAlarmMuted) {
+                    Icons.Rounded.NotificationsOff
+                  } else {
+                    Icons.Rounded.NotificationsActive
+                  },
+                  contentDescription = stringResource(R.string.cd_toggle_alarm),
+                  tint = if (uiState.isAlarmMuted) AlertRed else TransmitAmber,
+                  modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = stringResource(
+                    if (uiState.isAlarmMuted) R.string.ptt_alarm_muted else R.string.ptt_alarm_on
+                  ),
+                  style = MaterialTheme.typography.labelMedium,
+                  color = if (uiState.isAlarmMuted) AlertRed else TextPrimary,
+                )
+              }
+            }
+
+            Surface(
+              onClick = onToggleMute,
+              modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .testTag("mute_toggle_button"),
+              shape = RoundedCornerShape(12.dp),
+              color = if (uiState.isSpeakerMuted) AlertRedDeep else CarbonHigh,
+              border = BorderStroke(
+                1.dp,
+                if (uiState.isSpeakerMuted) AlertRed.copy(alpha = 0.55f) else BevelLine,
+              ),
+            ) {
+              Row(
+                modifier = Modifier
+                  .padding(horizontal = 12.dp, vertical = 10.dp)
+                  .semantics {
+                    contentDescription = if (uiState.isSpeakerMuted) "بی‌صدا" else "بلندگو"
+                  },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+              ) {
+                Icon(
+                  imageVector = if (uiState.isSpeakerMuted) {
+                    Icons.AutoMirrored.Rounded.VolumeOff
+                  } else {
+                    Icons.AutoMirrored.Rounded.VolumeUp
+                  },
+                  contentDescription = stringResource(R.string.cd_toggle_mute),
+                  tint = if (uiState.isSpeakerMuted) AlertRed else SignalGreen,
+                  modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = stringResource(
+                    if (uiState.isSpeakerMuted) R.string.ptt_speaker_muted else R.string.ptt_speaker_on
+                  ),
+                  style = MaterialTheme.typography.labelMedium,
+                  color = if (uiState.isSpeakerMuted) AlertRed else TextPrimary,
+                )
+              }
+            }
+          }
+
           CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Text(
               text = stringResource(R.string.ptt_codec_info),
-              style = MaterialTheme.typography.labelSmall,
+              style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = JetBrainsMonoFontFamily,
+                fontSize = 10.sp,
+                letterSpacing = 0.8.sp,
+              ),
               color = TextMuted,
+              textAlign = TextAlign.Center,
+              modifier = Modifier.fillMaxWidth(),
             )
-          }
-
-          Surface(
-            onClick = onToggleMute,
-            modifier = Modifier
-              .heightIn(min = 48.dp)
-              .testTag("mute_toggle_button"),
-            shape = RoundedCornerShape(12.dp),
-            color = if (uiState.isSpeakerMuted) AlertRedDeep else CarbonHigh,
-            border = BorderStroke(
-              1.dp,
-              if (uiState.isSpeakerMuted) AlertRed.copy(alpha = 0.55f) else BevelLine,
-            ),
-          ) {
-            Row(
-              modifier = Modifier
-                .padding(horizontal = 12.dp, vertical = 10.dp)
-                .semantics {
-                  contentDescription = if (uiState.isSpeakerMuted) "بی‌صدا" else "بلندگو فعال"
-                },
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-              Icon(
-                imageVector = if (uiState.isSpeakerMuted) {
-                  Icons.AutoMirrored.Rounded.VolumeOff
-                } else {
-                  Icons.AutoMirrored.Rounded.VolumeUp
-                },
-                contentDescription = stringResource(R.string.cd_toggle_mute),
-                tint = if (uiState.isSpeakerMuted) AlertRed else SignalGreen,
-                modifier = Modifier.size(18.dp),
-              )
-              Text(
-                text = stringResource(
-                  if (uiState.isSpeakerMuted) R.string.ptt_speaker_muted else R.string.ptt_speaker_on
-                ),
-                style = MaterialTheme.typography.labelMedium,
-                color = if (uiState.isSpeakerMuted) AlertRed else TextPrimary,
-              )
-            }
           }
         }
       }

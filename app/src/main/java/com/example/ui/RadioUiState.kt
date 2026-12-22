@@ -24,11 +24,15 @@ data class RadioUiState(
   val members: List<RoomMember> = emptyList(),
   val isAutoReconnecting: Boolean = false,
   val reconnectAttempt: Int = 0,
+  val connectionQualityPercent: Int = 0,
+  val pingMs: Int? = null,
 
   // Login screen state
   val codeInput: String = "",
   val isAuthenticating: Boolean = false,
   val loginError: String? = null,
+  val biometricLoginAvailable: Boolean = false,
+  val showBiometricEnrollDialog: Boolean = false,
 
   // Radio PTT screen state
   val isTransmitting: Boolean = false,
@@ -37,6 +41,7 @@ data class RadioUiState(
   val activeRxSpeakers: Int = 0,
   val rxAudioLevel: Float = 0f,
   val isSpeakerMuted: Boolean = false,
+  val isAlarmMuted: Boolean = false,
   val micPermissionMissing: Boolean = false,
   val radioErrorBanner: String? = null,
 

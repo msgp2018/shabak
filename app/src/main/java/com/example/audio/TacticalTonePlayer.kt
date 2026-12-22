@@ -40,6 +40,7 @@ class TacticalTonePlayer(context: Context) {
 
   private val playSeq = AtomicInteger(0)
   @Volatile private var released = false
+  @Volatile private var alarmMuted = false
 
   // Pre-rendered in memory for instant zero-lag playback
   private val txStartPcm = buildTxStartChirp()
@@ -59,6 +60,13 @@ class TacticalTonePlayer(context: Context) {
     } catch (e: Exception) {
       Log.w(TAG, "Vibrator service unavailable", e)
       null
+    }
+  }
+
+  fun setAlarmMuted(muted: Boolean) {
+    alarmMuted = muted
+    if (muted) {
+      playSeq.incrementAndGet()
     }
   }
 
@@ -88,7 +96,7 @@ class TacticalTonePlayer(context: Context) {
     fallbackTone: Int,
     fallbackMs: Int,
   ) {
-    if (released) return
+    if (released || alarmMuted) return
     val seq = playSeq.incrementAndGet()
     executor.execute {
       if (released || seq != playSeq.get()) return@execute

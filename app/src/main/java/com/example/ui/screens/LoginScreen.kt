@@ -28,6 +28,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -37,12 +38,14 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -87,8 +90,16 @@ fun LoginScreen(
   uiState: RadioUiState,
   onCodeChanged: (String) -> Unit,
   onSubmit: () -> Unit,
+  onBiometricLoginClick: () -> Unit,
 ) {
   var showCode by remember { mutableStateOf(false) }
+
+  // Offer fingerprint prompt immediately on opening LoginScreen if previously enrolled
+  LaunchedEffect(uiState.biometricLoginAvailable) {
+    if (uiState.biometricLoginAvailable && !uiState.isAuthenticating && uiState.loginError == null) {
+      onBiometricLoginClick()
+    }
+  }
 
   Box(modifier = Modifier.fillMaxSize()) {
     TacticalBackdrop(accentTint = TransmitAmber.copy(alpha = 0.35f))
@@ -302,6 +313,34 @@ fun LoginScreen(
                 Text(
                   text = stringResource(R.string.login_submit),
                   style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                )
+              }
+            }
+
+            if (uiState.biometricLoginAvailable) {
+              Spacer(modifier = Modifier.height(12.dp))
+              OutlinedButton(
+                onClick = onBiometricLoginClick,
+                enabled = !uiState.isAuthenticating,
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(50.dp)
+                  .testTag("biometric_login_button"),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, TransmitAmber.copy(alpha = 0.55f)),
+                colors = ButtonDefaults.outlinedButtonColors(
+                  contentColor = TransmitAmber,
+                ),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Fingerprint,
+                  contentDescription = null,
+                  modifier = Modifier.size(22.dp),
+                )
+                Spacer(modifier = Modifier.size(8.dp))
+                Text(
+                  text = stringResource(R.string.biometric_login_button),
+                  style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                 )
               }
             }

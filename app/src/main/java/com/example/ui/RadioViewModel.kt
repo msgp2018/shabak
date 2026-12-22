@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.R
 import com.example.audio.PttAudioEngine
 import com.example.audio.TacticalTonePlayer
+import com.example.data.BiometricAuthStore
 import com.example.data.ServerPreferences
 import com.example.network.MemberStatus
 import com.example.network.RadioSocketClient
@@ -23,15 +24,24 @@ import kotlinx.coroutines.launch
 class RadioViewModel(application: Application) : AndroidViewModel(application) {
   private val appContext = application.applicationContext
   private val serverPrefs = ServerPreferences(appContext)
+  private val biometricStore = BiometricAuthStore(appContext)
   private val deviceId = serverPrefs.getDeviceId()
-  private val tonePlayer = TacticalTonePlayer(appContext)
+  private val tonePlayer = TacticalTonePlayer(appContext).apply {
+    setAlarmMuted(serverPrefs.isAlarmMuted())
+  }
 
   private val _uiState = MutableStateFlow(
-    RadioUiState(serverUrl = serverPrefs.getServerUrl())
+    RadioUiState(
+      serverUrl = serverPrefs.getServerUrl(),
+      isAlarmMuted = serverPrefs.isAlarmMuted(),
+      biometricLoginAvailable = biometricStore.isBiometricAvailable() && biometricStore.hasSavedCode(),
+    )
   )
   val uiState: StateFlow<RadioUiState> = _uiState.asStateFlow()
 
   private var sessionCode: String? = null
+  private var pendingBiometricCode: String? = null
+  private var lastLoginUsedBiometric: Boolean = false
   private var txTimerJob: Job? = null
   private var authTimeoutJob: Job? = null
   private var authRetryCount: Int = 0
@@ -126,6 +136,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     sessionCode = code
+    lastLoginUsedBiometric = false
     authRetryCount = 0
     pendingRetryJob?.cancel()
     _uiState.update {
@@ -138,6 +149,70 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
     startAuthTimeout()
     socketClient.connectAndAuth(url, code, deviceId)
+  }
+
+  fun submitBiometricLogin() {
+    val state = _uiState.value
+    if (state.isAuthenticating) return
+
+    val savedCode = biometricStore.readSavedCode()
+    if (savedCode.isNullOrEmpty()) {
+      biometricStore.clear()
+      _uiState.update {
+        it.copy(
+          biometricLoginAvailable = false,
+          loginError = appContext.getString(R.string.login_error_invalid_code),
+        )
+      }
+      return
+    }
+
+    val url = state.serverUrl.trim()
+    if (!ServerPreferences.isValidWsUrl(url)) {
+      _uiState.update {
+        it.copy(loginError = appContext.getString(R.string.login_error_server_not_configured))
+      }
+      return
+    }
+
+    sessionCode = savedCode
+    lastLoginUsedBiometric = true
+    authRetryCount = 0
+    pendingRetryJob?.cancel()
+    _uiState.update {
+      it.copy(
+        isAuthenticating = true,
+        loginError = null,
+        connectionStatus = ConnectionStatus.CONNECTING,
+      )
+    }
+
+    startAuthTimeout()
+    socketClient.connectAndAuth(url, savedCode, deviceId)
+  }
+
+  fun confirmBiometricEnroll() {
+    val codeToSave = pendingBiometricCode ?: sessionCode
+    if (!codeToSave.isNullOrEmpty()) {
+      val saved = biometricStore.saveCode(codeToSave)
+      _uiState.update {
+        it.copy(
+          biometricLoginAvailable = saved,
+          showBiometricEnrollDialog = false,
+        )
+      }
+      if (saved) {
+        tonePlayer.playConfirm()
+      }
+    } else {
+      _uiState.update { it.copy(showBiometricEnrollDialog = false) }
+    }
+    pendingBiometricCode = null
+  }
+
+  fun dismissBiometricEnroll() {
+    pendingBiometricCode = null
+    _uiState.update { it.copy(showBiometricEnrollDialog = false) }
   }
 
   fun reconnect() {
@@ -247,6 +322,16 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     val newMuted = !_uiState.value.isSpeakerMuted
     audioEngine.setMuted(newMuted)
     _uiState.update { it.copy(isSpeakerMuted = newMuted) }
+  }
+
+  fun toggleAlarmMute() {
+    val newMuted = !_uiState.value.isAlarmMuted
+    serverPrefs.setAlarmMuted(newMuted)
+    tonePlayer.setAlarmMuted(newMuted)
+    _uiState.update { it.copy(isAlarmMuted = newMuted) }
+    if (!newMuted) {
+      tonePlayer.playConfirm()
+    }
   }
 
   fun saveNewUserCode() {
@@ -366,6 +451,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         isAuthenticating = false,
         isAutoReconnecting = false,
         reconnectAttempt = 0,
+        connectionQualityPercent = 0,
+        pingMs = null,
         isSavingCode = false,
         activeRxSpeakers = 0,
         serverTalkingCount = 0,
@@ -386,7 +473,11 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     sessionCode = null
 
     _uiState.update {
-      RadioUiState(serverUrl = it.serverUrl)
+      RadioUiState(
+        serverUrl = it.serverUrl,
+        isAlarmMuted = it.isAlarmMuted,
+        biometricLoginAvailable = biometricStore.isBiometricAvailable() && biometricStore.hasSavedCode(),
+      )
     }
   }
 
@@ -504,6 +595,17 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             tonePlayer.playConfirm()
             AppScreen.Radio
           }
+          val currentCode = sessionCode
+          val shouldOfferBiometric =
+            !lastLoginUsedBiometric &&
+              !currentCode.isNullOrEmpty() &&
+              biometricStore.isBiometricAvailable() &&
+              !biometricStore.isSameAsSaved(currentCode)
+          if (shouldOfferBiometric) {
+            pendingBiometricCode = currentCode
+          }
+          lastLoginUsedBiometric = true
+
           _uiState.update {
             it.copy(
               screen = targetScreen,
@@ -518,6 +620,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
               loginError = null,
               radioErrorBanner = null,
               codeInput = "",
+              biometricLoginAvailable = biometricStore.isBiometricAvailable() && biometricStore.hasSavedCode(),
+              showBiometricEnrollDialog = shouldOfferBiometric || it.showBiometricEnrollDialog,
             )
           }
         }
@@ -527,6 +631,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
           autoReconnectJob?.cancel()
           pendingRetryJob?.cancel()
           reconnectAttemptCount = 0
+          pendingBiometricCode = null
+          biometricStore.clear()
           sessionCode = null
           activeRemoteIds.clear()
           audioEngine.stopAll()
@@ -539,6 +645,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
               reconnectAttempt = 0,
               connectionStatus = ConnectionStatus.DISCONNECTED,
               members = emptyList(),
+              biometricLoginAvailable = false,
+              showBiometricEnrollDialog = false,
               loginError = event.message,
             )
           }
@@ -550,6 +658,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
           autoReconnectJob?.cancel()
           pendingRetryJob?.cancel()
           reconnectAttemptCount = 0
+          pendingBiometricCode = null
+          biometricStore.clear()
           sessionCode = null
           stopTransmitting(playTone = false)
           activeRemoteIds.clear()
@@ -560,6 +670,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             RadioUiState(
               serverUrl = it.serverUrl,
               screen = AppScreen.Login,
+              isAlarmMuted = it.isAlarmMuted,
+              biometricLoginAvailable = false,
               loginError = event.message,
             )
           }
@@ -626,9 +738,30 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
           }
         }
 
+        is RadioSocketEvent.ConnectionQualityUpdated -> {
+          _uiState.update {
+            if (it.connectionStatus == ConnectionStatus.CONNECTED) {
+              it.copy(
+                connectionQualityPercent = event.percent,
+                pingMs = event.rttMs,
+              )
+            } else {
+              it
+            }
+          }
+        }
+
         is RadioSocketEvent.AdminCodeUpdated -> {
+          var offerNewBio = false
           if (event.ok && event.newCode.isNotBlank()) {
             sessionCode = event.newCode
+            if (biometricStore.hasSavedCode()) {
+              biometricStore.clear()
+              if (biometricStore.isBiometricAvailable()) {
+                pendingBiometricCode = event.newCode
+                offerNewBio = true
+              }
+            }
           }
           _uiState.update {
             it.copy(
@@ -636,6 +769,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
               newAdminCodeInput = if (event.ok) "" else it.newAdminCodeInput,
               adminCodeMessage = event.message,
               adminCodeMessageIsError = !event.ok,
+              biometricLoginAvailable = if (event.ok && offerNewBio) false else it.biometricLoginAvailable,
+              showBiometricEnrollDialog = if (offerNewBio) true else it.showBiometricEnrollDialog,
             )
           }
           if (event.ok) {
@@ -704,6 +839,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                   ConnectionStatus.DISCONNECTED
                 },
+                connectionQualityPercent = 0,
+                pingMs = null,
                 isSavingCode = false,
                 activeRxSpeakers = 0,
                 serverTalkingCount = 0,

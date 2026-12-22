@@ -30,7 +30,7 @@
     <string name="ptt_standby">کانال آزاد · آماده ارسال</string>
     <string name="ptt_offline">ارتباط قطع است</string>
     <string name="ptt_reconnect">اتصال مجدد</string>
-    <string name="ptt_codec_info">LIVE · PCM 16kHz · MONO</string>
+    <string name="ptt_codec_info">ADPCM · 16kHz · 4× FAST</string>
     <string name="ptt_mode_tx">ارسال زنده روی کانال</string>
     <string name="ptt_mode_rx">پخش زنده از بلندگو</string>
     <string name="ptt_mode_idle">دریافت و ارسال جهانی</string>
@@ -38,12 +38,17 @@
     <string name="ptt_mic_permission_required">برای ارسال صدا، مجوز میکروفون لازم است</string>
     <string name="ptt_mic_permission_grant">اعطای مجوز</string>
     <string name="ptt_audio_error">خطا در دسترسی به میکروفون</string>
-    <string name="ptt_speaker_on">بلندگو فعال</string>
+    <string name="ptt_speaker_on">بلندگو</string>
     <string name="ptt_speaker_muted">بی‌صدا</string>
+    <string name="ptt_alarm_on">آلارم فعال</string>
+    <string name="ptt_alarm_muted">آلارم ساکت</string>
+    <string name="connection_quality_format">%1$d%%</string>
     <string name="cd_ptt_button">دکمه فشاری صحبت کردن</string>
     <string name="cd_disconnect_logout">خروج از اتاق</string>
     <string name="cd_toggle_mute">تغییر وضعیت پخش صدا</string>
+    <string name="cd_toggle_alarm">تغییر وضعیت صدای آلارم</string>
     <string name="cd_connection_indicator">وضعیت اتصال</string>
+    <string name="cd_connection_quality">کیفیت اتصال</string>
 
     <!-- Admin Screen -->
     <string name="admin_title">پنل مدیریت</string>
@@ -74,4 +79,16 @@
     <string name="member_status_reconnecting">در حال اتصال مجدد</string>
     <string name="member_status_offline">قطع</string>
     <string name="cd_open_members">نمایش وضعیت اتصال افراد</string>
+
+    <!-- Biometric / Fingerprint login -->
+    <string name="biometric_login_button">ورود با اثر انگشت</string>
+    <string name="biometric_enroll_title">فعال‌سازی ورود با اثر انگشت</string>
+    <string name="biometric_enroll_body">آیا مایل هستید دفعات بعد بدون وارد کردن دستی کد، با اثر انگشت وارد شوید؟ در صورت تغییر کد، پس از ورود دستی دوباره از شما پرسیده می‌شود.</string>
+    <string name="biometric_enroll_confirm">فعال‌سازی</string>
+    <string name="biometric_enroll_later">بعداً</string>
+    <string name="biometric_prompt_login_title">ورود با اثر انگشت</string>
+    <string name="biometric_prompt_login_subtitle">انگشت خود را برای ورود سریع قرار دهید</string>
+    <string name="biometric_prompt_enroll_title">تأیید اثر انگشت</string>
+    <string name="biometric_prompt_enroll_subtitle">برای فعال‌سازی ورود سریع، اثر انگشت خود را تأیید کنید</string>
+    <string name="biometric_cancel">انصراف</string>
 </resources>

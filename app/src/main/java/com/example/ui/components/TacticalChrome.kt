@@ -39,8 +39,22 @@ import com.example.ui.theme.AlertRed
 import com.example.ui.theme.BevelLine
 import com.example.ui.theme.CarbonBg
 import com.example.ui.theme.CarbonElevated
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.sp
+import com.example.ui.theme.BevelStrong
+import com.example.ui.theme.CarbonSurface
+import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.SignalGreen
+import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.WarningYellow
 
 @Composable
@@ -150,6 +164,95 @@ fun ConnectionStatusPill(
         style = MaterialTheme.typography.labelMedium,
         color = TextPrimary,
       )
+    }
+  }
+}
+
+@Composable
+fun ConnectionQualityBadge(
+  percent: Int,
+  pingMs: Int?,
+  status: ConnectionStatus,
+  modifier: Modifier = Modifier,
+) {
+  val isLive = status == ConnectionStatus.CONNECTED
+  val shownPercent = if (isLive) percent.coerceIn(0, 100) else 0
+  val activeBars = when {
+    !isLive || shownPercent == 0 -> 0
+    shownPercent >= 80 -> 4
+    shownPercent >= 55 -> 3
+    shownPercent >= 30 -> 2
+    else -> 1
+  }
+  val accentColor by animateColorAsState(
+    targetValue = when {
+      !isLive -> TextMuted
+      shownPercent >= 70 -> SignalGreen
+      shownPercent >= 40 -> WarningYellow
+      else -> AlertRed
+    },
+    label = "qualityColor",
+  )
+
+  val cd = stringResource(R.string.cd_connection_quality)
+
+  Surface(
+    modifier = modifier
+      .testTag("connection_quality_badge")
+      .semantics { contentDescription = "$cd $shownPercent%" },
+    shape = RoundedCornerShape(10.dp),
+    color = CarbonElevated.copy(alpha = 0.9f),
+    border = BorderStroke(
+      1.dp,
+      if (isLive) accentColor.copy(alpha = 0.4f) else BevelLine,
+    ),
+  ) {
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+      Row(
+        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        Canvas(modifier = Modifier.size(width = 16.dp, height = 13.dp)) {
+          val barCount = 4
+          val gap = 2.dp.toPx()
+          val barW = ((size.width - gap * (barCount - 1)) / barCount).coerceAtLeast(2.dp.toPx())
+          for (i in 0 until barCount) {
+            val frac = 0.32f + (i / 3f) * 0.68f
+            val h = size.height * frac
+            val x = i * (barW + gap)
+            val y = size.height - h
+            drawRoundRect(
+              color = if (i < activeBars) accentColor else BevelStrong.copy(alpha = 0.45f),
+              topLeft = Offset(x, y),
+              size = Size(barW, h),
+              cornerRadius = CornerRadius(barW / 2f, barW / 2f),
+            )
+          }
+        }
+
+        Text(
+          text = stringResource(R.string.connection_quality_format, shownPercent),
+          style = MaterialTheme.typography.labelSmall.copy(
+            fontFamily = JetBrainsMonoFontFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 11.sp,
+          ),
+          color = if (isLive) accentColor else TextMuted,
+        )
+
+        if (isLive && pingMs != null && pingMs > 0) {
+          Spacer(modifier = Modifier.width(1.dp))
+          Text(
+            text = "${pingMs}ms",
+            style = MaterialTheme.typography.labelSmall.copy(
+              fontFamily = JetBrainsMonoFontFamily,
+              fontSize = 9.sp,
+            ),
+            color = TextSecondary,
+          )
+        }
+      }
     }
   }
 }

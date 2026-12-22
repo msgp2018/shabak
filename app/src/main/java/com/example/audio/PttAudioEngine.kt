@@ -243,27 +243,43 @@ class PttAudioEngine(
   fun enqueueIncomingAudio(senderId: Int, pcmBytes: ByteArray, offset: Int, length: Int) {
     if (!isPlaybackRunning.get() || length <= 0 || length % 2 != 0) return
 
-    val totalSamples = length / 2
     val stream = senderStreams.getOrPut(senderId) { SenderStream() }
     stream.lastFrameTimeMs = System.currentTimeMillis()
 
-    var sampleIdx = 0
-    while (sampleIdx < totalSamples) {
-      val chunkSamples = minOf(FRAME_SAMPLES, totalSamples - sampleIdx)
-      val samples = ShortArray(chunkSamples)
-      var bytePos = offset + sampleIdx * 2
-      for (i in 0 until chunkSamples) {
-        val low = pcmBytes[bytePos].toInt() and 0xFF
-        val high = pcmBytes[bytePos + 1].toInt()
-        samples[i] = ((high shl 8) or low).toShort()
-        bytePos += 2
+    if (ImaAdpcmCodec.isAdpcmFrame(pcmBytes, offset, length)) {
+      val decoded = ImaAdpcmCodec.decode(pcmBytes, offset, length)
+      var sampleIdx = 0
+      while (sampleIdx < decoded.size) {
+        val chunkLen = minOf(FRAME_SAMPLES, decoded.size - sampleIdx)
+        val chunk = if (sampleIdx == 0 && chunkLen == decoded.size) {
+          decoded
+        } else {
+          decoded.copyOfRange(sampleIdx, sampleIdx + chunkLen)
+        }
+        stream.queue.add(chunk)
+        stream.queuedFrames.incrementAndGet()
+        sampleIdx += chunkLen
       }
-      stream.queue.add(samples)
-      stream.queuedFrames.incrementAndGet()
-      sampleIdx += chunkSamples
+    } else {
+      val totalSamples = length / 2
+      var sampleIdx = 0
+      while (sampleIdx < totalSamples) {
+        val chunkSamples = minOf(FRAME_SAMPLES, totalSamples - sampleIdx)
+        val samples = ShortArray(chunkSamples)
+        var bytePos = offset + sampleIdx * 2
+        for (i in 0 until chunkSamples) {
+          val low = pcmBytes[bytePos].toInt() and 0xFF
+          val high = pcmBytes[bytePos + 1].toInt()
+          samples[i] = ((high shl 8) or low).toShort()
+          bytePos += 2
+        }
+        stream.queue.add(samples)
+        stream.queuedFrames.incrementAndGet()
+        sampleIdx += chunkSamples
+      }
     }
 
-    // Strict queue cap (~100ms) drops stale frames so playback stays ultra-live
+    // Strict queue cap (~60ms) drops stale frames so playback stays ultra-live
     while (stream.queuedFrames.get() > MAX_QUEUE_FRAMES) {
       if (stream.queue.poll() != null) {
         stream.queuedFrames.decrementAndGet()
@@ -322,7 +338,8 @@ class PttAudioEngine(
     recordThread = Thread({
       Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
       val frameBuf = ByteArray(FRAME_BYTES)
-      val dspOut = ByteArray(FRAME_BYTES)
+      val dspSamples = ShortArray(FRAME_SAMPLES)
+      val filtered = DoubleArray(FRAME_SAMPLES)
       var lastLevelReportMs = 0L
 
       // Capture DSP filter state (removes DC hum, wind rumble, and high-frequency static)
@@ -356,7 +373,6 @@ class PttAudioEngine(
 
           if (bytesRead == FRAME_BYTES && isRecording.get()) {
             // Pass 1: compute filtered samples & frame energy
-            val filtered = DoubleArray(FRAME_SAMPLES)
             var sumSq = 0.0
             for (s in 0 until FRAME_SAMPLES) {
               val byteIdx = s * 2
@@ -387,15 +403,13 @@ class PttAudioEngine(
               gateGain += (targetGate - gateGain) * fadeStep
               val startFade = if (firstFrame && s < FADE_SAMPLES) s.toDouble() / FADE_SAMPLES else 1.0
               val clean = softClip((filtered[s] * gateGain * startFade).toInt())
-              val byteIdx = s * 2
-              dspOut[byteIdx] = (clean and 0xFF).toByte()
-              dspOut[byteIdx + 1] = ((clean shr 8) and 0xFF).toByte()
+              dspSamples[s] = clean.toShort()
             }
             firstFrame = false
 
-            // Send immediately over WebSocket (only silence-skip? No, sending quiet gated frame keeps clock smooth)
-            val payload = dspOut.copyOf()
-            onAudioFrameCaptured(payload)
+            // Compress 640 bytes -> 166 bytes (4x faster transmission over mobile/slow networks)
+            val compressed = ImaAdpcmCodec.encode(dspSamples, FRAME_SAMPLES)
+            onAudioFrameCaptured(compressed)
 
             val now = System.currentTimeMillis()
             if (now - lastLevelReportMs >= LEVEL_REPORT_MS) {
@@ -506,7 +520,7 @@ class PttAudioEngine(
     private const val FADE_SAMPLES = 48 // 3ms click-free fade-in
     private const val IDLE_POLL_MS = 2L
     private const val JITTER_START_FRAMES = 1 // Start playing after just 1 frame (20ms!)
-    private const val JITTER_FORCE_PLAY_MS = 15L
+    private const val JITTER_FORCE_PLAY_MS = 12L
     private const val MAX_MISSED_FRAMES = 2 // 40ms holdover grace
     private const val MAX_QUEUE_FRAMES = 3 // Ultra-tight 60ms queue cap for minimal delay
     private const val SENDER_TIMEOUT_MS = 350L

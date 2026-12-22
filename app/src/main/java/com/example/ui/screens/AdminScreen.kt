@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.ui.ConnectionStatus
 import com.example.ui.RadioUiState
+import com.example.ui.components.ConnectionQualityBadge
 import com.example.ui.components.ConnectionStatusPill
 import com.example.ui.components.MemberStatusCardList
 import com.example.ui.components.TacticalBackdrop
@@ -124,7 +125,17 @@ fun AdminScreen(
           )
         }
 
-        ConnectionStatusPill(status = uiState.connectionStatus)
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          ConnectionQualityBadge(
+            percent = uiState.connectionQualityPercent,
+            pingMs = uiState.pingMs,
+            status = uiState.connectionStatus,
+          )
+          ConnectionStatusPill(status = uiState.connectionStatus)
+        }
       }
 
       Column(
