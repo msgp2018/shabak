@@ -772,7 +772,7 @@ private fun TacticalPttControl(
     Canvas(modifier = Modifier.fillMaxSize()) {
       val center = Offset(size.width / 2f, size.height / 2f)
       val maxRadius = size.minDimension / 2f
-      val baseRingRadius = maxRadius - 26.dp.toPx()
+      val baseRingRadius = (maxRadius - 26.dp.toPx()).coerceAtLeast(1f)
 
       // Outer expanding sonar rings when live TX or RX
       if (isTransmitting || isReceiving) {

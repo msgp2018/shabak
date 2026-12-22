@@ -54,6 +54,9 @@ import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TransmitAmber
 
 class MainActivity : FragmentActivity() {
+  private var isShowingBiometricPrompt: Boolean = false
+  private var isRequestingMicPermission: Boolean = false
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge(
@@ -77,20 +80,39 @@ class MainActivity : FragmentActivity() {
               ) == PackageManager.PERMISSION_GRANTED
             )
           }
+          var micPermissionFlowActive by remember { mutableStateOf(false) }
 
           val micPermissionLauncher = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.RequestPermission(),
           ) { granted ->
+            isRequestingMicPermission = false
+            micPermissionFlowActive = false
             hasMicPermission = granted
             viewModel.onMicPermissionMissing(!granted)
           }
 
+          fun requestMicPermissionSafely() {
+            if (!micPermissionFlowActive) {
+              isRequestingMicPermission = true
+              micPermissionFlowActive = true
+              try {
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+              } catch (_: Exception) {
+                isRequestingMicPermission = false
+                micPermissionFlowActive = false
+              }
+            }
+          }
+
           // Disconnect and play disconnect cue whenever the app moves to background
+          // (skip transient ON_STOP triggered by system permission or biometric overlay)
           DisposableEffect(lifecycleOwner) {
             val observer = LifecycleEventObserver { _, event ->
               when (event) {
                 Lifecycle.Event.ON_STOP -> {
-                  viewModel.onAppBackgrounded()
+                  if (!isRequestingMicPermission && !isShowingBiometricPrompt) {
+                    viewModel.onAppBackgrounded()
+                  }
                 }
                 Lifecycle.Event.ON_RESUME -> {
                   val granted = ContextCompat.checkSelfPermission(
@@ -120,7 +142,7 @@ class MainActivity : FragmentActivity() {
           // Prompt for microphone permission smoothly when entering the PTT radio screen
           LaunchedEffect(uiState.screen) {
             if (uiState.screen == AppScreen.Radio && !hasMicPermission) {
-              micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+              requestMicPermissionSafely()
             }
           }
 
@@ -142,22 +164,13 @@ class MainActivity : FragmentActivity() {
               uiState = uiState,
               onCodeChanged = viewModel::onCodeInputChanged,
               onSubmit = viewModel::submitLogin,
-              onBiometricLoginClick = {
-                showBiometricPrompt(
-                  title = getString(R.string.biometric_prompt_login_title),
-                  subtitle = getString(R.string.biometric_prompt_login_subtitle),
-                  onAuthenticated = { viewModel.submitBiometricLogin() },
-                )
-              },
               onBackToCalculator = viewModel::lockToCalculator,
             )
 
             AppScreen.Radio -> RadioScreen(
               uiState = uiState,
               hasMicPermission = hasMicPermission,
-              onRequestMicPermission = {
-                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-              },
+              onRequestMicPermission = { requestMicPermissionSafely() },
               onPttStart = viewModel::startTransmitting,
               onPttStop = { viewModel.stopTransmitting(playTone = true) },
               onToggleMute = viewModel::toggleSpeakerMute,
@@ -177,7 +190,8 @@ class MainActivity : FragmentActivity() {
             )
           }
 
-          if (uiState.showBiometricEnrollDialog) {
+          // Only display biometric enrollment prompt after entering Radio and once any OS mic prompt settles
+          if (uiState.showBiometricEnrollDialog && uiState.screen == AppScreen.Radio && !micPermissionFlowActive) {
             AlertDialog(
               onDismissRequest = viewModel::dismissBiometricEnroll,
               containerColor = CarbonElevated,
@@ -243,30 +257,45 @@ class MainActivity : FragmentActivity() {
     subtitle: String,
     onAuthenticated: () -> Unit,
   ) {
-    val executor = ContextCompat.getMainExecutor(this)
-    val prompt = BiometricPrompt(
-      this,
-      executor,
-      object : BiometricPrompt.AuthenticationCallback() {
-        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-          super.onAuthenticationSucceeded(result)
-          onAuthenticated()
-        }
-      },
-    )
+    if (isShowingBiometricPrompt || isFinishing || isDestroyed) return
+    if (supportFragmentManager.isStateSaved) return
+    if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
 
-    val infoBuilder = BiometricPrompt.PromptInfo.Builder()
-      .setTitle(title)
-      .setNegativeButtonText(getString(R.string.biometric_cancel))
-      .setAllowedAuthenticators(BiometricAuthStore.AUTHENTICATORS)
-    if (subtitle.isNotBlank()) {
-      infoBuilder.setSubtitle(subtitle)
-    }
-    val info = infoBuilder.build()
-
+    isShowingBiometricPrompt = true
     try {
-      prompt.authenticate(info)
+      val executor = ContextCompat.getMainExecutor(this)
+      val prompt = BiometricPrompt(
+        this,
+        executor,
+        object : BiometricPrompt.AuthenticationCallback() {
+          override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+            super.onAuthenticationSucceeded(result)
+            isShowingBiometricPrompt = false
+            onAuthenticated()
+          }
+
+          override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+            super.onAuthenticationError(errorCode, errString)
+            isShowingBiometricPrompt = false
+          }
+
+          override fun onAuthenticationFailed() {
+            super.onAuthenticationFailed()
+          }
+        },
+      )
+
+      val infoBuilder = BiometricPrompt.PromptInfo.Builder()
+        .setTitle(title)
+        .setNegativeButtonText(getString(R.string.biometric_cancel))
+        .setAllowedAuthenticators(BiometricAuthStore.AUTHENTICATORS)
+        .setConfirmationRequired(false)
+      if (subtitle.isNotBlank()) {
+        infoBuilder.setSubtitle(subtitle)
+      }
+      prompt.authenticate(infoBuilder.build())
     } catch (_: Exception) {
+      isShowingBiometricPrompt = false
     }
   }
 }

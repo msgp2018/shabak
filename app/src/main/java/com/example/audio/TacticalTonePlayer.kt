@@ -98,12 +98,15 @@ class TacticalTonePlayer(context: Context) {
   ) {
     if (released || alarmMuted) return
     val seq = playSeq.incrementAndGet()
-    executor.execute {
-      if (released || seq != playSeq.get()) return@execute
-      val played = playPcmBlocking(samples, isAlarm, seq)
-      if (!played && !released && seq == playSeq.get()) {
-        playFallback(fallbackTone, fallbackMs)
+    try {
+      executor.execute {
+        if (released || seq != playSeq.get()) return@execute
+        val played = playPcmBlocking(samples, isAlarm, seq)
+        if (!played && !released && seq == playSeq.get()) {
+          playFallback(fallbackTone, fallbackMs)
+        }
       }
+    } catch (_: Exception) {
     }
   }
 
@@ -152,8 +155,19 @@ class TacticalTonePlayer(context: Context) {
       return false
     }
 
+    if (track.state != AudioTrack.STATE_INITIALIZED) {
+      try {
+        track.release()
+      } catch (_: Exception) {
+      }
+      return false
+    }
+
     return try {
-      Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+      try {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+      } catch (_: Exception) {
+      }
       track.setVolume(1.0f)
       track.play()
 

@@ -44,6 +44,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.ui.theme.CarbonBg
 import com.example.ui.theme.CarbonElevated
 import com.example.ui.theme.CarbonHigh
@@ -88,12 +90,21 @@ fun CalculatorScreen(
   var hasError by remember { mutableStateOf(false) }
   var autoPrompted by remember { mutableStateOf(false) }
 
+  val lifecycleOwner = LocalLifecycleOwner.current
+
   // Silently fire system biometric prompt once on launch when already enrolled (no UI hint shown)
   LaunchedEffect(biometricLoginAvailable) {
     if (biometricLoginAvailable && !autoPrompted && !isAuthenticating) {
       autoPrompted = true
-      delay(160L)
-      onSilentBiometricTrigger()
+      var waitedMs = 0L
+      while (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && waitedMs < 1500L) {
+        delay(80L)
+        waitedMs += 80L
+      }
+      delay(120L)
+      if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+        onSilentBiometricTrigger()
+      }
     }
   }
 

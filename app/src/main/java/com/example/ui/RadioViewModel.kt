@@ -606,6 +606,30 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
           pendingRetryJob?.cancel()
           reconnectAttemptCount = 0
           activeRemoteIds.clear()
+          // Hard policy: Biometric login is NEVER allowed for the master/admin code.
+          if (lastLoginUsedBiometric && event.role == UserRole.ADMIN) {
+            pendingBiometricCode = null
+            biometricStore.clear()
+            sessionCode = null
+            audioEngine.stopAll()
+            socketClient.disconnect(intentional = true, sendLogoutFrame = true)
+            _uiState.update {
+              it.copy(
+                screen = AppScreen.Login,
+                connectionStatus = ConnectionStatus.DISCONNECTED,
+                isAuthenticating = false,
+                isAutoReconnecting = false,
+                reconnectAttempt = 0,
+                members = emptyList(),
+                biometricLoginAvailable = false,
+                showBiometricEnrollDialog = false,
+                loginError = appContext.getString(R.string.biometric_error_admin_forbidden),
+              )
+            }
+            tonePlayer.playDisconnectError()
+            return@launch
+          }
+
           val targetScreen = if (event.role == UserRole.ADMIN) {
             audioEngine.stopAll()
             AppScreen.Admin
@@ -615,13 +639,17 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             AppScreen.Radio
           }
           val currentCode = sessionCode
+          // Only offer fingerprint enrollment for regular USER logins (never for master/admin code).
           val shouldOfferBiometric =
-            !lastLoginUsedBiometric &&
+            event.role == UserRole.USER &&
+              !lastLoginUsedBiometric &&
               !currentCode.isNullOrEmpty() &&
               biometricStore.isBiometricAvailable() &&
               !biometricStore.isSameAsSaved(currentCode)
           if (shouldOfferBiometric) {
             pendingBiometricCode = currentCode
+          } else if (event.role == UserRole.ADMIN) {
+            pendingBiometricCode = null
           }
           lastLoginUsedBiometric = true
 
@@ -640,7 +668,11 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
               radioErrorBanner = null,
               codeInput = "",
               biometricLoginAvailable = biometricStore.isBiometricAvailable() && biometricStore.hasSavedCode(),
-              showBiometricEnrollDialog = shouldOfferBiometric || it.showBiometricEnrollDialog,
+              showBiometricEnrollDialog = when {
+                event.role == UserRole.ADMIN -> false
+                shouldOfferBiometric -> true
+                else -> it.showBiometricEnrollDialog
+              },
             )
           }
         }
@@ -742,12 +774,17 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         is RadioSocketEvent.UserCodeUpdated -> {
+          if (event.ok) {
+            // Invalidate any previously saved user code on this device immediately.
+            biometricStore.clear()
+          }
           _uiState.update {
             it.copy(
               isSavingCode = false,
               newCodeInput = if (event.ok) "" else it.newCodeInput,
               adminMessage = event.message,
               adminMessageIsError = !event.ok,
+              biometricLoginAvailable = if (event.ok) false else it.biometricLoginAvailable,
             )
           }
           if (event.ok) {
@@ -771,16 +808,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         is RadioSocketEvent.AdminCodeUpdated -> {
-          var offerNewBio = false
           if (event.ok && event.newCode.isNotBlank()) {
             sessionCode = event.newCode
-            if (biometricStore.hasSavedCode()) {
-              biometricStore.clear()
-              if (biometricStore.isBiometricAvailable()) {
-                pendingBiometricCode = event.newCode
-                offerNewBio = true
-              }
-            }
           }
           _uiState.update {
             it.copy(
@@ -788,8 +817,6 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
               newAdminCodeInput = if (event.ok) "" else it.newAdminCodeInput,
               adminCodeMessage = event.message,
               adminCodeMessageIsError = !event.ok,
-              biometricLoginAvailable = if (event.ok && offerNewBio) false else it.biometricLoginAvailable,
-              showBiometricEnrollDialog = if (offerNewBio) true else it.showBiometricEnrollDialog,
             )
           }
           if (event.ok) {

@@ -71,8 +71,7 @@ class PttAudioEngine(
 
     try {
       audioManager.mode = AudioManager.MODE_NORMAL
-    } catch (_: SecurityException) {
-    } catch (_: IllegalStateException) {
+    } catch (_: Exception) {
     }
 
     senderStreams.clear()
@@ -111,10 +110,27 @@ class PttAudioEngine(
       return
     }
 
+    if (track.state != AudioTrack.STATE_INITIALIZED) {
+      try {
+        track.release()
+      } catch (_: Exception) {
+      }
+      isPlaybackRunning.set(false)
+      onAudioError("خروجی صدا آماده نیست")
+      return
+    }
+
     audioTrack = track
 
     playbackThread = Thread({
-      Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+      try {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+      } catch (_: Exception) {
+        try {
+          Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+        } catch (_: Exception) {
+        }
+      }
       val mixAccum = IntArray(FRAME_SAMPLES)
       val outSamples = ShortArray(FRAME_SAMPLES)
       val silenceSamples = ShortArray(FRAME_SAMPLES)
@@ -193,7 +209,11 @@ class PttAudioEngine(
               sumSq += norm * norm
             }
             val rms = sqrt(sumSq / FRAME_SAMPLES).toFloat().coerceIn(0f, 1f)
-            track.write(outSamples, 0, FRAME_SAMPLES, AudioTrack.WRITE_BLOCKING)
+            val written = track.write(outSamples, 0, FRAME_SAMPLES, AudioTrack.WRITE_BLOCKING)
+            if (written < 0) {
+              Log.w(TAG, "AudioTrack write error: $written")
+              break
+            }
 
             if (activeCount != lastReportedSpeakers || nowMs - lastReportMs >= LEVEL_REPORT_MS) {
               lastReportedSpeakers = activeCount
@@ -202,7 +222,11 @@ class PttAudioEngine(
             }
           } else if (activeCount > 0) {
             prevOutSample = 0
-            track.write(silenceSamples, 0, FRAME_SAMPLES, AudioTrack.WRITE_BLOCKING)
+            val written = track.write(silenceSamples, 0, FRAME_SAMPLES, AudioTrack.WRITE_BLOCKING)
+            if (written < 0) {
+              Log.w(TAG, "AudioTrack silence write error: $written")
+              break
+            }
           } else {
             prevOutSample = 0
             if (lastReportedSpeakers != 0) {
@@ -223,12 +247,16 @@ class PttAudioEngine(
       } finally {
         try {
           track.stop()
-        } catch (_: IllegalStateException) {
+        } catch (_: Exception) {
         }
-        track.release()
+        try {
+          track.release()
+        } catch (_: Exception) {
+        }
         if (audioTrack === track) {
           audioTrack = null
         }
+        isPlaybackRunning.set(false)
         onRxStateChanged(0, 0f)
       }
     }, "PTT-AudioMixer").apply {
@@ -336,7 +364,14 @@ class PttAudioEngine(
     attachAudioEffects(record.audioSessionId)
 
     recordThread = Thread({
-      Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+      try {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+      } catch (_: Exception) {
+        try {
+          Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+        } catch (_: Exception) {
+        }
+      }
       val frameBuf = ByteArray(FRAME_BYTES)
       val dspSamples = ShortArray(FRAME_SAMPLES)
       val filtered = DoubleArray(FRAME_SAMPLES)

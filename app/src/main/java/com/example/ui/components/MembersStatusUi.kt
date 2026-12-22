@@ -40,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -78,6 +79,8 @@ fun MemberStatusStrip(
 
   val cdOpen = stringResource(R.string.cd_open_members)
 
+  val uniqueMembers = remember(members) { members.distinctBy { it.id } }
+
   LazyRow(
     modifier = modifier
       .fillMaxWidth()
@@ -86,7 +89,7 @@ fun MemberStatusStrip(
     contentPadding = PaddingValues(horizontal = 2.dp),
     horizontalArrangement = Arrangement.spacedBy(8.dp),
   ) {
-    items(members, key = { "${it.id}_${it.label}" }) { member ->
+    items(uniqueMembers, key = { it.id }) { member ->
       val isSelf = member.id == selfClientId
       val statusColor by animateColorAsState(
         targetValue = memberStatusColor(member.status, isSelf),
