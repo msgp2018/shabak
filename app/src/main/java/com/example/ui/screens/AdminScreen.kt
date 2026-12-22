@@ -104,7 +104,6 @@ fun AdminScreen(
         .imePadding()
         .padding(horizontal = 20.dp, vertical = 12.dp),
     ) {
-      // Top navigation & connection telemetry bar
       Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -121,38 +120,7 @@ fun AdminScreen(
           )
         }
 
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          AnimatedVisibility(visible = uiState.connectionStatus == ConnectionStatus.CONNECTED) {
-            Surface(
-              modifier = Modifier.testTag("admin_online_count_badge"),
-              shape = RoundedCornerShape(50),
-              color = CarbonElevated.copy(alpha = 0.92f),
-              border = BorderStroke(1.dp, BevelLine),
-            ) {
-              Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-              ) {
-                Icon(
-                  imageVector = Icons.Rounded.People,
-                  contentDescription = null,
-                  tint = TextSecondary,
-                  modifier = Modifier.size(16.dp),
-                )
-                Text(
-                  text = stringResource(R.string.online_count_format, uiState.onlineCount),
-                  style = MaterialTheme.typography.labelMedium,
-                  color = TextPrimary,
-                )
-              }
-            }
-          }
-          ConnectionStatusPill(status = uiState.connectionStatus)
-        }
+        ConnectionStatusPill(status = uiState.connectionStatus)
       }
 
       Column(
@@ -183,7 +151,7 @@ fun AdminScreen(
             )
           }
 
-          Spacer(modifier = Modifier.height(16.dp))
+          Spacer(modifier = Modifier.height(14.dp))
 
           Text(
             text = stringResource(R.string.admin_title),
@@ -200,9 +168,64 @@ fun AdminScreen(
             textAlign = TextAlign.Center,
           )
 
-          Spacer(modifier = Modifier.height(24.dp))
+          Spacer(modifier = Modifier.height(22.dp))
 
-          // Fixed master code notice pill
+          // Prominent live online user counter card
+          Surface(
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("admin_online_count_badge"),
+            shape = RoundedCornerShape(18.dp),
+            color = CarbonSurface.copy(alpha = 0.94f),
+            border = BorderStroke(1.dp, SignalGreen.copy(alpha = 0.38f)),
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                Box(
+                  modifier = Modifier
+                    .size(40.dp)
+                    .background(SignalGreenDim.copy(alpha = 0.7f), CircleShape),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.People,
+                    contentDescription = null,
+                    tint = SignalGreen,
+                    modifier = Modifier.size(22.dp),
+                  )
+                }
+                Text(
+                  text = stringResource(R.string.admin_online_label),
+                  style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                  color = TextPrimary,
+                )
+              }
+
+              CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Text(
+                  text = uiState.onlineCount.toString(),
+                  style = MaterialTheme.typography.headlineMedium.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                  ),
+                  color = SignalGreen,
+                )
+              }
+            }
+          }
+
+          Spacer(modifier = Modifier.height(14.dp))
+
+          // Fixed master code + force kick notice pill
           Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
@@ -389,7 +412,7 @@ fun AdminScreen(
             }
           }
 
-          Spacer(modifier = Modifier.height(16.dp))
+          Spacer(modifier = Modifier.height(14.dp))
 
           TextButton(
             onClick = onLogout,

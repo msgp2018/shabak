@@ -22,6 +22,7 @@ import kotlinx.coroutines.launch
 class RadioViewModel(application: Application) : AndroidViewModel(application) {
   private val appContext = application.applicationContext
   private val serverPrefs = ServerPreferences(appContext)
+  private val deviceId = serverPrefs.getDeviceId()
   private val tonePlayer = TacticalTonePlayer()
 
   private val _uiState = MutableStateFlow(
@@ -29,10 +30,11 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
   )
   val uiState: StateFlow<RadioUiState> = _uiState.asStateFlow()
 
-  // Held in memory only during active session so quick reconnect works; cleared on logout
   private var sessionCode: String? = null
   private var txTimerJob: Job? = null
   private var authTimeoutJob: Job? = null
+
+  private val activeRemoteIds = mutableSetOf<Int>()
 
   private val socketClient = RadioSocketClient(::handleSocketEvent)
 
@@ -81,14 +83,6 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun updateServerUrl(newUrl: String): Boolean {
-    val trimmed = newUrl.trim()
-    if (!ServerPreferences.isValidWsUrl(trimmed)) return false
-    serverPrefs.setServerUrl(trimmed)
-    _uiState.update { it.copy(serverUrl = trimmed, loginError = null) }
-    return true
-  }
-
   fun submitLogin() {
     val state = _uiState.value
     if (state.isAuthenticating) return
@@ -117,7 +111,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     startAuthTimeout()
-    socketClient.connectAndAuth(url, code)
+    socketClient.connectAndAuth(url, code, deviceId)
   }
 
   fun reconnect() {
@@ -135,7 +129,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
       )
     }
     startAuthTimeout()
-    socketClient.connectAndAuth(url, code)
+    socketClient.connectAndAuth(url, code, deviceId)
   }
 
   fun startTransmitting() {
@@ -148,11 +142,11 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     if (state.isTransmitting) return
 
     val started = audioEngine.startRecording()
-    if (!started) {
-      return
-    }
+    if (!started) return
 
+    socketClient.sendTxStart()
     tonePlayer.playTxStart()
+
     val startedAt = SystemClock.elapsedRealtime()
     _uiState.update {
       it.copy(
@@ -259,8 +253,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     val wasConnectedOrConnecting = state.connectionStatus != ConnectionStatus.DISCONNECTED
     stopTransmitting(playTone = false)
     authTimeoutJob?.cancel()
+    activeRemoteIds.clear()
     audioEngine.stopAll()
-    socketClient.disconnect(intentional = true)
+    socketClient.disconnect(intentional = true, sendLogoutFrame = true)
 
     if (wasConnectedOrConnecting) {
       tonePlayer.playTxStop()
@@ -272,6 +267,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         isAuthenticating = false,
         isSavingCode = false,
         activeRxSpeakers = 0,
+        serverTalkingCount = 0,
         rxAudioLevel = 0f,
       )
     }
@@ -280,8 +276,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
   fun logoutToLogin() {
     stopTransmitting(playTone = false)
     authTimeoutJob?.cancel()
+    activeRemoteIds.clear()
     audioEngine.stopAll()
-    socketClient.disconnect(intentional = true)
+    socketClient.disconnect(intentional = true, sendLogoutFrame = true)
     sessionCode = null
 
     _uiState.update {
@@ -294,7 +291,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     authTimeoutJob = viewModelScope.launch {
       delay(AUTH_TIMEOUT_MS)
       if (_uiState.value.isAuthenticating) {
-        socketClient.disconnect(intentional = true)
+        socketClient.disconnect(intentional = true, sendLogoutFrame = false)
         _uiState.update {
           it.copy(
             isAuthenticating = false,
@@ -308,15 +305,31 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   private fun handleSocketEvent(event: RadioSocketEvent) {
+    // CRITICAL: Audio packets go straight to the lock-free playback queue on the socket
+    // reader thread so incoming speech never waits on Compose / main-thread frames.
+    if (event is RadioSocketEvent.AudioFrameReceived) {
+      if (_uiState.value.screen == AppScreen.Radio) {
+        audioEngine.enqueueIncomingAudio(
+          senderId = event.senderId,
+          pcmBytes = event.bytes,
+          offset = event.offset,
+          length = event.length,
+        )
+      }
+      return
+    }
+
     viewModelScope.launch {
       when (event) {
         is RadioSocketEvent.Authenticated -> {
           authTimeoutJob?.cancel()
+          activeRemoteIds.clear()
           val targetScreen = if (event.role == UserRole.ADMIN) {
             audioEngine.stopAll()
             AppScreen.Admin
           } else {
             audioEngine.startPlayback()
+            tonePlayer.playConfirm()
             AppScreen.Radio
           }
           _uiState.update {
@@ -324,6 +337,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
               screen = targetScreen,
               connectionStatus = ConnectionStatus.CONNECTED,
               onlineCount = event.onlineCount,
+              serverTalkingCount = 0,
               isAuthenticating = false,
               loginError = null,
               radioErrorBanner = null,
@@ -335,8 +349,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         is RadioSocketEvent.AuthFailed -> {
           authTimeoutJob?.cancel()
           sessionCode = null
+          activeRemoteIds.clear()
           audioEngine.stopAll()
-          socketClient.disconnect(intentional = true)
+          socketClient.disconnect(intentional = true, sendLogoutFrame = false)
           _uiState.update {
             it.copy(
               screen = AppScreen.Login,
@@ -348,22 +363,43 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
           tonePlayer.playDisconnectError()
         }
 
-        is RadioSocketEvent.RoomStateUpdated -> {
-          _uiState.update { it.copy(onlineCount = event.onlineCount) }
-        }
-
-        is RadioSocketEvent.AudioFrameReceived -> {
-          if (_uiState.value.screen == AppScreen.Radio) {
-            audioEngine.enqueueIncomingAudio(
-              senderId = event.senderId,
-              pcmBytes = event.bytes,
-              offset = event.offset,
-              length = event.length,
+        is RadioSocketEvent.ForceLoggedOut -> {
+          authTimeoutJob?.cancel()
+          sessionCode = null
+          stopTransmitting(playTone = false)
+          activeRemoteIds.clear()
+          audioEngine.stopAll()
+          socketClient.disconnect(intentional = true, sendLogoutFrame = false)
+          tonePlayer.playDisconnectError()
+          _uiState.update {
+            RadioUiState(
+              serverUrl = it.serverUrl,
+              screen = AppScreen.Login,
+              loginError = event.message,
             )
           }
         }
 
+        is RadioSocketEvent.RoomStateUpdated -> {
+          _uiState.update {
+            it.copy(
+              onlineCount = event.onlineCount,
+              serverTalkingCount = event.talkingCount,
+            )
+          }
+        }
+
+        is RadioSocketEvent.SenderStarted -> {
+          if (_uiState.value.screen == AppScreen.Radio) {
+            val isNew = activeRemoteIds.add(event.senderId)
+            if (isNew && !_uiState.value.isSpeakerMuted) {
+              tonePlayer.playRxStart()
+            }
+          }
+        }
+
         is RadioSocketEvent.SenderStopped -> {
+          activeRemoteIds.remove(event.senderId)
           audioEngine.removeSender(event.senderId)
         }
 
@@ -377,7 +413,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             )
           }
           if (event.ok) {
-            tonePlayer.playTxStart()
+            tonePlayer.playConfirm()
           } else {
             tonePlayer.playDisconnectError()
           }
@@ -387,6 +423,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
           authTimeoutJob?.cancel()
           val current = _uiState.value
           stopTransmitting(playTone = false)
+          activeRemoteIds.clear()
           audioEngine.stopAll()
 
           if (event.unexpected) {
@@ -411,11 +448,14 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                 connectionStatus = ConnectionStatus.DISCONNECTED,
                 isSavingCode = false,
                 activeRxSpeakers = 0,
+                serverTalkingCount = 0,
                 rxAudioLevel = 0f,
               )
             }
           }
         }
+
+        is RadioSocketEvent.AudioFrameReceived -> Unit
       }
     }
   }
@@ -430,7 +470,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   companion object {
-    private const val AUTH_TIMEOUT_MS = 18_000L
+    private const val AUTH_TIMEOUT_MS = 28_000L // Generous for Render free-tier cold start
     private val USER_CODE_REGEX = Regex("^\\d{4,12}$")
   }
 }

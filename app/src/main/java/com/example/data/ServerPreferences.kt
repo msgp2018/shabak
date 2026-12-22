@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.content.Context
+import java.util.UUID
 
 class ServerPreferences(context: Context) {
   private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -18,9 +19,24 @@ class ServerPreferences(context: Context) {
     prefs.edit().putString(KEY_SERVER_URL, url.trim()).apply()
   }
 
+  /**
+   * Stable per-install device identifier sent only during auth so the server can
+   * replace stale half-open sockets from the exact same phone and keep onlineCount exact.
+   */
+  fun getDeviceId(): String {
+    val existing = prefs.getString(KEY_DEVICE_ID, null)?.trim()
+    if (!existing.isNullOrEmpty() && existing.length >= 8) {
+      return existing
+    }
+    val generated = UUID.randomUUID().toString().replace("-", "").take(24)
+    prefs.edit().putString(KEY_DEVICE_ID, generated).apply()
+    return generated
+  }
+
   companion object {
     private const val PREFS_NAME = "tactical_ptt_prefs"
     private const val KEY_SERVER_URL = "ws_server_url"
+    private const val KEY_DEVICE_ID = "device_session_id"
     private const val LEGACY_PLACEHOLDER_URL = "wss://tactical-ptt-server.onrender.com"
 
     // Live Render.com WebSocket server URL

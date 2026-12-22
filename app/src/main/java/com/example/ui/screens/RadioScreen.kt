@@ -3,8 +3,12 @@ package com.example.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -58,9 +62,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -104,6 +111,7 @@ import com.example.ui.theme.TransmitDeep
 import com.example.ui.theme.TransmitGlow
 import java.util.Locale
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -128,13 +136,17 @@ fun RadioScreen(
   }
 
   val isConnected = uiState.connectionStatus == ConnectionStatus.CONNECTED
-  val isReceiving = !uiState.isTransmitting && uiState.activeRxSpeakers > 0 && isConnected
+  val effectiveRxCount = maxOf(
+    uiState.activeRxSpeakers,
+    if (!uiState.isTransmitting) uiState.serverTalkingCount else 0,
+  )
+  val isReceiving = !uiState.isTransmitting && effectiveRxCount > 0 && isConnected
 
   val ambientColor by animateColorAsState(
     targetValue = when {
       uiState.isTransmitting -> TransmitAmber
       isReceiving -> ReceiveCyan
-      isConnected -> SignalGreen.copy(alpha = 0.4f)
+      isConnected -> SignalGreen.copy(alpha = 0.42f)
       else -> AlertRed.copy(alpha = 0.55f)
     },
     animationSpec = tween(220),
@@ -144,7 +156,7 @@ fun RadioScreen(
   val activeLevel by animateFloatAsState(
     targetValue = when {
       uiState.isTransmitting -> uiState.txAudioLevel
-      isReceiving -> uiState.rxAudioLevel
+      isReceiving -> maxOf(uiState.rxAudioLevel, 0.25f)
       else -> 0f
     },
     animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
@@ -158,12 +170,26 @@ fun RadioScreen(
       stringResource(R.string.ptt_offline)
     uiState.isTransmitting ->
       stringResource(R.string.ptt_transmitting)
-    uiState.activeRxSpeakers > 1 ->
-      stringResource(R.string.ptt_receiving_multi, uiState.activeRxSpeakers)
-    uiState.activeRxSpeakers == 1 ->
+    effectiveRxCount > 1 ->
+      stringResource(R.string.ptt_receiving_multi, effectiveRxCount)
+    effectiveRxCount == 1 ->
       stringResource(R.string.ptt_receiving)
     else ->
       stringResource(R.string.ptt_standby)
+  }
+
+  val modeTag = when {
+    !isConnected -> "OFF"
+    uiState.isTransmitting -> "TX"
+    isReceiving -> "RX"
+    else -> "LIVE"
+  }
+
+  val modeSubtext = when {
+    !isConnected -> stringResource(R.string.ptt_mode_off)
+    uiState.isTransmitting -> stringResource(R.string.ptt_mode_tx)
+    isReceiving -> stringResource(R.string.ptt_mode_rx)
+    else -> stringResource(R.string.ptt_mode_idle)
   }
 
   val statusColor by animateColorAsState(
@@ -186,7 +212,7 @@ fun RadioScreen(
         .padding(horizontal = 20.dp, vertical = 12.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-      // Top telemetry bar: status pill, online counter, logout button
+      // Top telemetry bar
       Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -202,8 +228,8 @@ fun RadioScreen(
             Surface(
               modifier = Modifier.testTag("online_count_badge"),
               shape = RoundedCornerShape(50),
-              color = CarbonElevated.copy(alpha = 0.92f),
-              border = BorderStroke(1.dp, BevelLine),
+              color = CarbonElevated.copy(alpha = 0.94f),
+              border = BorderStroke(1.dp, SignalGreen.copy(alpha = 0.35f)),
             ) {
               Row(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -213,12 +239,12 @@ fun RadioScreen(
                 Icon(
                   imageVector = Icons.Rounded.People,
                   contentDescription = null,
-                  tint = TextSecondary,
+                  tint = SignalGreen,
                   modifier = Modifier.size(16.dp),
                 )
                 Text(
                   text = stringResource(R.string.online_count_format, uiState.onlineCount),
-                  style = MaterialTheme.typography.labelMedium,
+                  style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                   color = TextPrimary,
                 )
               }
@@ -239,33 +265,75 @@ fun RadioScreen(
         }
       }
 
-      Spacer(modifier = Modifier.height(16.dp))
+      Spacer(modifier = Modifier.height(14.dp))
 
-      // Live channel state readout (pure audio — no text chat/history)
-      Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.padding(top = 8.dp),
+      // Live Channel Status & Spectrum Console Card
+      Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = CarbonSurface.copy(alpha = 0.92f),
+        border = BorderStroke(
+          1.dp,
+          when {
+            uiState.isTransmitting -> TransmitAmber.copy(alpha = 0.65f)
+            isReceiving -> ReceiveCyan.copy(alpha = 0.65f)
+            else -> BevelLine
+          },
+        ),
       ) {
-        Text(
-          text = statusHeadline,
-          style = MaterialTheme.typography.headlineSmall,
-          color = statusColor,
-          textAlign = TextAlign.Center,
-        )
-        Spacer(modifier = Modifier.height(6.dp))
-        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-          Text(
-            text = if (uiState.isTransmitting) {
-              formatElapsed(uiState.txElapsedMs)
-            } else {
-              "CH-01 · PTT"
-            },
-            style = MaterialTheme.typography.labelSmall.copy(
-              fontFamily = JetBrainsMonoFontFamily,
-              fontSize = 14.sp,
-              letterSpacing = 1.6.sp,
-            ),
-            color = if (uiState.isTransmitting) TransmitGlow else TextMuted,
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(
+                text = statusHeadline,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = statusColor,
+              )
+              Text(
+                text = modeSubtext,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary,
+              )
+            }
+
+            Surface(
+              shape = RoundedCornerShape(10.dp),
+              color = statusColor.copy(alpha = 0.16f),
+              border = BorderStroke(1.dp, statusColor.copy(alpha = 0.55f)),
+            ) {
+              CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Text(
+                  text = if (uiState.isTransmitting) {
+                    formatElapsed(uiState.txElapsedMs)
+                  } else {
+                    modeTag
+                  },
+                  style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp,
+                    letterSpacing = 1.2.sp,
+                  ),
+                  color = statusColor,
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+              }
+            }
+          }
+
+          LiveSpectrumBar(
+            level = activeLevel,
+            isActive = uiState.isTransmitting || isReceiving,
+            barColor = statusColor,
           )
         }
       }
@@ -278,8 +346,8 @@ fun RadioScreen(
         contentAlignment = Alignment.Center,
       ) {
         val maxSide = minOf(maxWidth, maxHeight)
-        val buttonSize = (maxSide * 0.66f).coerceIn(196.dp, 268.dp)
-        val ringSize = buttonSize + 72.dp
+        val buttonSize = (maxSide * 0.65f).coerceIn(196.dp, 268.dp)
+        val ringSize = buttonSize + 84.dp
 
         TacticalPttControl(
           buttonSize = buttonSize,
@@ -416,7 +484,7 @@ fun RadioScreen(
       Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
-        color = CarbonSurface.copy(alpha = 0.9f),
+        color = CarbonSurface.copy(alpha = 0.92f),
         border = BorderStroke(1.dp, BevelLine),
       ) {
         Row(
@@ -450,7 +518,7 @@ fun RadioScreen(
               modifier = Modifier
                 .padding(horizontal = 12.dp, vertical = 10.dp)
                 .semantics {
-                  contentDescription = if (uiState.isSpeakerMuted) "بی‌صدا" else "صدا فعال"
+                  contentDescription = if (uiState.isSpeakerMuted) "بی‌صدا" else "بلندگو فعال"
                 },
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -462,7 +530,7 @@ fun RadioScreen(
                   Icons.AutoMirrored.Rounded.VolumeUp
                 },
                 contentDescription = stringResource(R.string.cd_toggle_mute),
-                tint = if (uiState.isSpeakerMuted) AlertRed else TextPrimary,
+                tint = if (uiState.isSpeakerMuted) AlertRed else SignalGreen,
                 modifier = Modifier.size(18.dp),
               )
               Text(
@@ -476,6 +544,56 @@ fun RadioScreen(
           }
         }
       }
+    }
+  }
+}
+
+@Composable
+private fun LiveSpectrumBar(
+  level: Float,
+  isActive: Boolean,
+  barColor: Color,
+) {
+  val inf = rememberInfiniteTransition(label = "spectrumWave")
+  val phase by inf.animateFloat(
+    initialValue = 0f,
+    targetValue = (2.0 * PI).toFloat(),
+    animationSpec = infiniteRepeatable(
+      animation = tween(durationMillis = 900),
+      repeatMode = RepeatMode.Restart,
+    ),
+    label = "spectrumPhase",
+  )
+
+  Canvas(
+    modifier = Modifier
+      .fillMaxWidth()
+      .height(26.dp),
+  ) {
+    val barCount = 28
+    val gap = 4.dp.toPx()
+    val totalGap = gap * (barCount - 1)
+    val barWidth = ((size.width - totalGap) / barCount).coerceAtLeast(2.dp.toPx())
+    val mid = (barCount - 1) / 2f
+
+    for (i in 0 until barCount) {
+      val distNorm = abs(i - mid) / mid // 0 at center, 1 at edges
+      val weight = 1f - distNorm * 0.65f
+      val wave = (0.5f + 0.5f * sin(phase + i * 0.65f))
+      val fraction = if (isActive) {
+        (0.18f + level * 0.82f * weight * (0.45f + 0.55f * wave)).coerceIn(0.14f, 1f)
+      } else {
+        0.12f
+      }
+      val h = size.height * fraction
+      val x = i * (barWidth + gap)
+      val y = (size.height - h) / 2f
+      drawRoundRect(
+        color = if (isActive) barColor.copy(alpha = 0.55f + 0.45f * fraction) else BevelLine,
+        topLeft = Offset(x, y),
+        size = Size(barWidth, h),
+        cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f),
+      )
     }
   }
 }
@@ -499,6 +617,17 @@ private fun TacticalPttControl(
   val latestRequestMic by rememberUpdatedState(onRequestMicPermission)
   val latestStart by rememberUpdatedState(onPttStart)
   val latestStop by rememberUpdatedState(onPttStop)
+
+  val inf = rememberInfiniteTransition(label = "sonarPulse")
+  val sonarProgress by inf.animateFloat(
+    initialValue = 0f,
+    targetValue = 1f,
+    animationSpec = infiniteRepeatable(
+      animation = tween(durationMillis = 1200),
+      repeatMode = RepeatMode.Restart,
+    ),
+    label = "sonarProgress",
+  )
 
   val pressScale by animateFloatAsState(
     targetValue = if (isTransmitting) 0.94f else 1f,
@@ -525,37 +654,49 @@ private fun TacticalPttControl(
     modifier = Modifier.size(ringSize),
     contentAlignment = Alignment.Center,
   ) {
-    // Hardware knurled ring & reactive audio wave Canvas
     Canvas(modifier = Modifier.fillMaxSize()) {
       val center = Offset(size.width / 2f, size.height / 2f)
       val maxRadius = size.minDimension / 2f
-      val baseRingRadius = maxRadius - 20.dp.toPx()
+      val baseRingRadius = maxRadius - 26.dp.toPx()
 
-      // Dynamic acoustic ripple rings
+      // Outer expanding sonar rings when live TX or RX
       if (isTransmitting || isReceiving) {
         val rippleColor = if (isTransmitting) TransmitAmber else ReceiveCyan
-        val expand1 = baseRingRadius + (4.dp.toPx() + 18.dp.toPx() * audioLevel)
-        val expand2 = baseRingRadius + (10.dp.toPx() + 26.dp.toPx() * audioLevel)
-
+        val r1 = baseRingRadius + sonarProgress * 26.dp.toPx()
+        val a1 = (1f - sonarProgress) * (0.45f + 0.35f * audioLevel)
         drawCircle(
-          color = rippleColor.copy(alpha = 0.28f + 0.35f * audioLevel),
-          radius = expand1,
+          color = rippleColor.copy(alpha = a1.coerceIn(0f, 0.85f)),
+          radius = r1,
           center = center,
-          style = Stroke(width = 3.dp.toPx()),
+          style = Stroke(width = 2.5.dp.toPx()),
         )
+
+        val p2 = (sonarProgress + 0.5f) % 1f
+        val r2 = baseRingRadius + p2 * 26.dp.toPx()
+        val a2 = (1f - p2) * (0.35f + 0.25f * audioLevel)
         drawCircle(
-          color = rippleColor.copy(alpha = 0.14f + 0.2f * audioLevel),
-          radius = expand2,
+          color = rippleColor.copy(alpha = a2.coerceIn(0f, 0.7f)),
+          radius = r2,
           center = center,
-          style = Stroke(width = 1.5.dp.toPx()),
+          style = Stroke(width = 1.8.dp.toPx()),
         )
       }
 
-      // Precision radial dial ticks (60 hardware notches)
+      // Machined outer bezel ring
+      drawCircle(
+        brush = Brush.linearGradient(
+          colors = listOf(BevelStrong, CarbonSurface, BevelLine),
+        ),
+        radius = baseRingRadius + 4.dp.toPx(),
+        center = center,
+        style = Stroke(width = 1.5.dp.toPx()),
+      )
+
+      // 60 radial dial ticks
       val tickCount = 60
-      val innerTick = baseRingRadius - 6.dp.toPx()
-      val outerTickMajor = baseRingRadius + 4.dp.toPx()
-      val outerTickMinor = baseRingRadius
+      val innerTick = baseRingRadius - 7.dp.toPx()
+      val outerTickMajor = baseRingRadius + 2.dp.toPx()
+      val outerTickMinor = baseRingRadius - 2.dp.toPx()
       for (i in 0 until tickCount) {
         val angle = (i * 2.0 * PI / tickCount) - (PI / 2.0)
         val isMajor = i % 5 == 0
@@ -569,7 +710,8 @@ private fun TacticalPttControl(
           y = center.y + (sin(angle) * outer).toFloat(),
         )
 
-        val isLit = (isTransmitting || isReceiving) && (i.toFloat() / tickCount <= (0.25f + audioLevel * 0.75f))
+        val isLit = (isTransmitting || isReceiving) &&
+          (i.toFloat() / tickCount <= (0.25f + audioLevel * 0.75f))
         val tickColor = when {
           isLit && isTransmitting -> TransmitGlow
           isLit && isReceiving -> ReceiveCyan
@@ -587,7 +729,6 @@ private fun TacticalPttControl(
       }
     }
 
-    // Large circular tactile PTT hardware cap
     val capBrush = when {
       isTransmitting -> Brush.radialGradient(
         colors = listOf(TransmitGlow, TransmitAmber, TransmitDeep),
@@ -596,10 +737,10 @@ private fun TacticalPttControl(
         colors = listOf(ReceiveDeep.copy(alpha = 0.95f), CarbonElevated, CarbonSurface),
       )
       isConnected -> Brush.radialGradient(
-        colors = listOf(CarbonHigh, CarbonElevated, CarbonSurface),
+        colors = listOf(Color(0xFF28313C), CarbonElevated, CarbonSurface),
       )
       else -> Brush.radialGradient(
-        colors = listOf(CarbonElevated.copy(alpha = 0.75f), CarbonSurface),
+        colors = listOf(CarbonElevated.copy(alpha = 0.78f), CarbonSurface),
       )
     }
 
@@ -628,7 +769,7 @@ private fun TacticalPttControl(
             awaitFirstDown(requireUnconsumed = false)
             if (!latestConnected) {
               haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-              latestStart() // Plays disconnect error tone
+              latestStart()
               waitForUpOrCancellation()
               return@awaitEachGesture
             }
@@ -665,10 +806,10 @@ private fun TacticalPttControl(
             !isConnected -> AlertRed
             else -> TextPrimary
           },
-          modifier = Modifier.size(60.dp),
+          modifier = Modifier.size(62.dp),
         )
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
         Text(
           text = when {
@@ -684,6 +825,21 @@ private fun TacticalPttControl(
           },
           textAlign = TextAlign.Center,
         )
+
+        if (isConnected && !isTransmitting) {
+          Spacer(modifier = Modifier.height(4.dp))
+          CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Text(
+              text = "PTT",
+              style = MaterialTheme.typography.labelSmall.copy(
+                letterSpacing = 2.4.sp,
+                fontWeight = FontWeight.Bold,
+              ),
+              color = if (isReceiving) ReceiveCyan.copy(alpha = 0.85f) else TextMuted,
+              modifier = Modifier.alpha(0.9f),
+            )
+          }
+        }
       }
     }
   }

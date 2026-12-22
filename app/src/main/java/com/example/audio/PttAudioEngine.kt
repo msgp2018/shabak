@@ -3,7 +3,6 @@ package com.example.audio
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
-import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -22,10 +21,11 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.sqrt
 
 /**
- * Low-latency full-duplex voice engine:
- * - Capture: AudioRecord 16kHz mono PCM16, 20ms frames (640 bytes) with hardware AEC/NS/AGC.
- * - Playback: Per-sender jitter queues mixed in real time (soft-clipped Int32->Int16)
- *   into a single low-latency AudioTrack so multiple simultaneous speakers sound clear.
+ * Low-latency live streaming walkie-talkie voice engine:
+ * - Capture: AudioRecord 16kHz mono PCM16, 40ms frames (1280 bytes, 25 pkt/s) streamed
+ *   immediately while PTT is held — never records-then-sends.
+ * - Playback: USAGE_MEDIA loudspeaker AudioTrack for loud, crystal-clear output on every
+ *   Android device with per-sender jitter buffers, real-time multi-speaker mixing, and soft clipping.
  */
 class PttAudioEngine(
   context: Context,
@@ -34,7 +34,8 @@ class PttAudioEngine(
   private val onRxStateChanged: (activeSpeakers: Int, level: Float) -> Unit,
   private val onAudioError: (String) -> Unit,
 ) {
-  private val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+  private val audioManager =
+    context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
   private val isRecording = AtomicBoolean(false)
   private val isPlaybackRunning = AtomicBoolean(false)
@@ -49,14 +50,13 @@ class PttAudioEngine(
   private var gainControl: AutomaticGainControl? = null
 
   private var audioTrack: AudioTrack? = null
-  private var previousAudioMode: Int = AudioManager.MODE_NORMAL
 
-  // Per-sender incoming frame queue & metadata
   private class SenderStream {
     val queue = ConcurrentLinkedQueue<ShortArray>()
     val queuedFrames = AtomicInteger(0)
     @Volatile var lastFrameTimeMs: Long = System.currentTimeMillis()
     @Volatile var startedPlaying: Boolean = false
+    @Volatile var missedFrames: Int = 0
   }
 
   private val senderStreams = ConcurrentHashMap<Int, SenderStream>()
@@ -65,54 +65,28 @@ class PttAudioEngine(
     isMuted.set(muted)
   }
 
-  fun configureSpeakerMode(enabled: Boolean) {
-    try {
-      if (enabled) {
-        previousAudioMode = audioManager.mode
-        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-          val speaker = audioManager.availableCommunicationDevices.firstOrNull {
-            it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-          }
-          if (speaker != null) {
-            audioManager.setCommunicationDevice(speaker)
-          }
-        } else {
-          @Suppress("DEPRECATION")
-          audioManager.isSpeakerphoneOn = true
-        }
-      } else {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-          audioManager.clearCommunicationDevice()
-        } else {
-          @Suppress("DEPRECATION")
-          audioManager.isSpeakerphoneOn = false
-        }
-        audioManager.mode = previousAudioMode
-      }
-    } catch (e: SecurityException) {
-      Log.w(TAG, "AudioManager mode change blocked", e)
-    } catch (e: IllegalStateException) {
-      Log.w(TAG, "AudioManager mode change failed", e)
-    }
-  }
-
   fun startPlayback() {
     if (isPlaybackRunning.getAndSet(true)) return
 
-    configureSpeakerMode(true)
+    // Ensure standard loud media routing so voice never gets stuck in quiet earpiece mode
+    try {
+      audioManager.mode = AudioManager.MODE_NORMAL
+    } catch (_: SecurityException) {
+    } catch (_: IllegalStateException) {
+    }
+
     senderStreams.clear()
 
     val minBufBytes = AudioTrack.getMinBufferSize(
       SAMPLE_RATE_HZ,
       AudioFormat.CHANNEL_OUT_MONO,
       AudioFormat.ENCODING_PCM_16BIT,
-    ).coerceAtLeast(FRAME_BYTES * 4)
+    ).coerceAtLeast(FRAME_BYTES * 3)
 
     val bufferBytes = maxOf(minBufBytes, FRAME_BYTES * 6)
 
     val attrs = AudioAttributes.Builder()
-      .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+      .setUsage(AudioAttributes.USAGE_MEDIA)
       .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
       .build()
 
@@ -164,18 +138,17 @@ class PttAudioEngine(
           while (iterator.hasNext()) {
             val (_, stream) = iterator.next()
 
-            // Remove silent/stale senders
             if (nowMs - stream.lastFrameTimeMs > SENDER_TIMEOUT_MS && stream.queue.isEmpty()) {
               iterator.remove()
               continue
             }
 
-            // Wait for tiny jitter cushion before starting a new burst
             if (!stream.startedPlaying) {
               if (stream.queuedFrames.get() >= JITTER_START_FRAMES ||
-                nowMs - stream.lastFrameTimeMs > JITTER_FORCE_PLAY_MS
+                (stream.queuedFrames.get() > 0 && nowMs - stream.lastFrameTimeMs > JITTER_FORCE_PLAY_MS)
               ) {
                 stream.startedPlaying = true
+                stream.missedFrames = 0
               } else {
                 continue
               }
@@ -184,27 +157,27 @@ class PttAudioEngine(
             val frame = stream.queue.poll()
             if (frame != null) {
               stream.queuedFrames.decrementAndGet()
+              stream.missedFrames = 0
               activeCount++
               val len = minOf(frame.size, FRAME_SAMPLES)
               for (i in 0 until len) {
                 mixAccum[i] += frame[i].toInt()
               }
             } else {
-              // Brief pause in burst
-              stream.startedPlaying = false
+              // Hold burst open briefly across tiny mobile jitter gaps instead of chopping
+              stream.missedFrames++
+              if (stream.missedFrames > MAX_MISSED_FRAMES) {
+                stream.startedPlaying = false
+              }
             }
           }
 
           if (activeCount > 0 && !isMuted.get()) {
             var sumSq = 0.0
+            val speakerScale = if (activeCount > 1) 0.72f else 1.0f
             for (i in 0 until FRAME_SAMPLES) {
-              // Soft-limit headroom scaling when multiple users speak simultaneously
-              val mixed = if (activeCount > 1) {
-                (mixAccum[i] * 0.78f).toInt()
-              } else {
-                mixAccum[i]
-              }
-              val clamped = mixed.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+              val boosted = (mixAccum[i] * RX_PREAMP_GAIN * speakerScale).toInt()
+              val clamped = softClip(boosted)
               val s = clamped.toShort()
               outSamples[i] = s
               val norm = clamped / 32768.0
@@ -216,24 +189,21 @@ class PttAudioEngine(
             if (activeCount != lastReportedSpeakers || nowMs - lastReportMs >= LEVEL_REPORT_MS) {
               lastReportedSpeakers = activeCount
               lastReportMs = nowMs
-              onRxStateChanged(activeCount, (rms * 3.2f).coerceIn(0f, 1f))
+              onRxStateChanged(activeCount, (rms * 3.4f).coerceIn(0f, 1f))
             }
+          } else if (activeCount > 0) {
+            track.write(silenceSamples, 0, FRAME_SAMPLES, AudioTrack.WRITE_BLOCKING)
           } else {
-            // Keep AudioTrack clock smooth with minimal silence write only when unmuted or idle sleep
-            if (activeCount > 0) {
-              track.write(silenceSamples, 0, FRAME_SAMPLES, AudioTrack.WRITE_BLOCKING)
-            } else {
-              if (lastReportedSpeakers != 0) {
-                lastReportedSpeakers = 0
-                onRxStateChanged(0, 0f)
-              }
-              val elapsedMs = (System.nanoTime() - cycleStartNs) / 1_000_000L
-              val sleepMs = (FRAME_DURATION_MS - elapsedMs).coerceAtLeast(4L)
-              try {
-                Thread.sleep(sleepMs)
-              } catch (_: InterruptedException) {
-                break
-              }
+            if (lastReportedSpeakers != 0) {
+              lastReportedSpeakers = 0
+              onRxStateChanged(0, 0f)
+            }
+            val elapsedMs = (System.nanoTime() - cycleStartNs) / 1_000_000L
+            val sleepMs = (IDLE_POLL_MS - elapsedMs).coerceAtLeast(4L)
+            try {
+              Thread.sleep(sleepMs)
+            } catch (_: InterruptedException) {
+              break
             }
           }
         }
@@ -256,26 +226,36 @@ class PttAudioEngine(
     }
   }
 
+  /**
+   * Lock-free enqueue called directly from the WebSocket reader thread so incoming
+   * speech never waits on Android's main UI thread.
+   */
   fun enqueueIncomingAudio(senderId: Int, pcmBytes: ByteArray, offset: Int, length: Int) {
     if (!isPlaybackRunning.get() || length <= 0 || length % 2 != 0) return
 
-    val sampleCount = length / 2
-    val samples = ShortArray(sampleCount)
-    var pos = offset
-    for (i in 0 until sampleCount) {
-      val low = pcmBytes[pos].toInt() and 0xFF
-      val high = pcmBytes[pos + 1].toInt()
-      samples[i] = ((high shl 8) or low).toShort()
-      pos += 2
-    }
-
+    val totalSamples = length / 2
     val stream = senderStreams.getOrPut(senderId) { SenderStream() }
     stream.lastFrameTimeMs = System.currentTimeMillis()
-    stream.queue.add(samples)
-    val depth = stream.queuedFrames.incrementAndGet()
 
-    // Bound queue depth strictly to keep latency low (< 300ms even after network stalls)
-    while (depth > MAX_QUEUE_FRAMES && stream.queuedFrames.get() > MAX_QUEUE_FRAMES) {
+    // Support arbitrary incoming chunk sizes cleanly by slicing into FRAME_SAMPLES
+    var sampleIdx = 0
+    while (sampleIdx < totalSamples) {
+      val chunkSamples = minOf(FRAME_SAMPLES, totalSamples - sampleIdx)
+      val samples = ShortArray(chunkSamples)
+      var bytePos = offset + sampleIdx * 2
+      for (i in 0 until chunkSamples) {
+        val low = pcmBytes[bytePos].toInt() and 0xFF
+        val high = pcmBytes[bytePos + 1].toInt()
+        samples[i] = ((high shl 8) or low).toShort()
+        bytePos += 2
+      }
+      stream.queue.add(samples)
+      stream.queuedFrames.incrementAndGet()
+      sampleIdx += chunkSamples
+    }
+
+    // Bound queue depth so latency stays under ~250ms even on flaky networks
+    while (stream.queuedFrames.get() > MAX_QUEUE_FRAMES) {
       if (stream.queue.poll() != null) {
         stream.queuedFrames.decrementAndGet()
       } else {
@@ -303,7 +283,7 @@ class PttAudioEngine(
       return false
     }
 
-    val recordBufBytes = maxOf(minBufBytes, FRAME_BYTES * 4)
+    val recordBufBytes = maxOf(minBufBytes, FRAME_BYTES * 3)
 
     val record = try {
       AudioRecord(
@@ -358,13 +338,13 @@ class PttAudioEngine(
           }
 
           if (bytesRead == FRAME_BYTES && isRecording.get()) {
-            val payload = frameBuf.copyOf()
-            onAudioFrameCaptured(payload)
+            val boosted = applyTxGainAndCopy(frameBuf)
+            onAudioFrameCaptured(boosted)
 
             val now = System.currentTimeMillis()
             if (now - lastLevelReportMs >= LEVEL_REPORT_MS) {
               lastLevelReportMs = now
-              onTxLevelChanged(computeRmsLevel(payload))
+              onTxLevelChanged(computeRmsLevel(boosted))
             }
           }
         }
@@ -417,7 +397,31 @@ class PttAudioEngine(
       }
     }
     senderStreams.clear()
-    configureSpeakerMode(false)
+  }
+
+  private fun applyTxGainAndCopy(src: ByteArray): ByteArray {
+    val out = ByteArray(src.size)
+    var i = 0
+    while (i + 1 < src.size) {
+      val low = src[i].toInt() and 0xFF
+      val high = src[i + 1].toInt()
+      val sample = ((high shl 8) or low).toShort().toInt()
+      val boosted = softClip((sample * TX_PREAMP_GAIN).toInt())
+      out[i] = (boosted and 0xFF).toByte()
+      out[i + 1] = ((boosted shr 8) and 0xFF).toByte()
+      i += 2
+    }
+    return out
+  }
+
+  // Smooth saturation limiter preventing harsh digital distortion on loud speech
+  private fun softClip(sample: Int): Int {
+    val limit = 30000
+    return when {
+      sample > limit -> limit + ((sample - limit) / 6).coerceAtMost(2767)
+      sample < -limit -> -limit + ((sample + limit) / 6).coerceAtLeast(-2768)
+      else -> sample
+    }
   }
 
   private fun attachAudioEffects(sessionId: Int) {
@@ -473,14 +477,18 @@ class PttAudioEngine(
     private const val TAG = "PttAudioEngine"
 
     const val SAMPLE_RATE_HZ = 16000
-    const val FRAME_DURATION_MS = 20L
-    const val FRAME_SAMPLES = 320 // 20ms @ 16kHz
-    const val FRAME_BYTES = FRAME_SAMPLES * 2 // 640 bytes (PCM 16-bit mono)
+    const val FRAME_SAMPLES = 640 // 40ms @ 16kHz -> 25 packets/s (smooth on mobile networks)
+    const val FRAME_BYTES = FRAME_SAMPLES * 2 // 1280 bytes (PCM 16-bit mono)
 
-    private const val JITTER_START_FRAMES = 2 // 40ms jitter buffer
-    private const val JITTER_FORCE_PLAY_MS = 60L
-    private const val MAX_QUEUE_FRAMES = 8 // max 160ms buffer cap
-    private const val SENDER_TIMEOUT_MS = 350L
-    private const val LEVEL_REPORT_MS = 40L
+    private const val IDLE_POLL_MS = 12L
+    private const val JITTER_START_FRAMES = 2 // 80ms initial cushion
+    private const val JITTER_FORCE_PLAY_MS = 90L
+    private const val MAX_MISSED_FRAMES = 2 // Hold burst across small network jitter
+    private const val MAX_QUEUE_FRAMES = 7 // Max ~280ms cap so voice stays live
+    private const val SENDER_TIMEOUT_MS = 550L
+    private const val LEVEL_REPORT_MS = 35L
+
+    private const val TX_PREAMP_GAIN = 1.45f
+    private const val RX_PREAMP_GAIN = 1.35f
   }
 }

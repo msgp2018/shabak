@@ -17,6 +17,7 @@ data class RadioUiState(
   val serverUrl: String = "",
   val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
   val onlineCount: Int = 0,
+  val serverTalkingCount: Int = 0,
 
   // Login screen state
   val codeInput: String = "",

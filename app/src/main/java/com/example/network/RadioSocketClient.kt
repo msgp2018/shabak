@@ -25,13 +25,15 @@ sealed interface RadioSocketEvent {
   ) : RadioSocketEvent
 
   data class AuthFailed(val message: String) : RadioSocketEvent
-  data class RoomStateUpdated(val onlineCount: Int) : RadioSocketEvent
+  data class ForceLoggedOut(val message: String) : RadioSocketEvent
+  data class RoomStateUpdated(val onlineCount: Int, val talkingCount: Int) : RadioSocketEvent
   data class AudioFrameReceived(
     val senderId: Int,
     val bytes: ByteArray,
     val offset: Int,
     val length: Int,
   ) : RadioSocketEvent
+  data class SenderStarted(val senderId: Int) : RadioSocketEvent
   data class SenderStopped(val senderId: Int) : RadioSocketEvent
   data class UserCodeUpdated(val ok: Boolean, val message: String) : RadioSocketEvent
   data class Disconnected(val unexpected: Boolean, val reason: String) : RadioSocketEvent
@@ -43,22 +45,22 @@ class RadioSocketClient(
   private val client = OkHttpClient.Builder()
     .connectTimeout(12, TimeUnit.SECONDS)
     .readTimeout(0, TimeUnit.MILLISECONDS)
-    .pingInterval(20, TimeUnit.SECONDS)
+    .pingInterval(8, TimeUnit.SECONDS)
     .retryOnConnectionFailure(false)
     .build()
 
   @Volatile private var webSocket: WebSocket? = null
   private val closedIntentionally = AtomicBoolean(false)
-  private val authCompleted = AtomicBoolean(false)
+  private val forceLogoutHandled = AtomicBoolean(false)
 
-  fun connectAndAuth(serverUrl: String, code: String) {
-    disconnect(intentional = true)
+  fun connectAndAuth(serverUrl: String, code: String, deviceId: String) {
+    disconnect(intentional = true, sendLogoutFrame = false)
     closedIntentionally.set(false)
-    authCompleted.set(false)
+    forceLogoutHandled.set(false)
 
     val request = try {
       Request.Builder().url(serverUrl.trim()).build()
-    } catch (e: IllegalArgumentException) {
+    } catch (_: IllegalArgumentException) {
       onEvent(RadioSocketEvent.Disconnected(unexpected = true, reason = "نشانی سرور نامعتبر است"))
       return
     }
@@ -70,6 +72,7 @@ class RadioSocketClient(
           val authPayload = JSONObject()
             .put("type", "auth")
             .put("code", code)
+            .put("deviceId", deviceId)
             .toString()
           webSocket.send(authPayload)
         }
@@ -83,7 +86,6 @@ class RadioSocketClient(
           if (raw.size <= HEADER_BYTES || (raw.size - HEADER_BYTES) % 2 != 0) {
             return
           }
-          // Parse 4-byte uint32BE senderId
           val senderId = ((raw[0].toInt() and 0xFF) shl 24) or
             ((raw[1].toInt() and 0xFF) shl 16) or
             ((raw[2].toInt() and 0xFF) shl 8) or
@@ -107,9 +109,18 @@ class RadioSocketClient(
           if (this@RadioSocketClient.webSocket === webSocket) {
             this@RadioSocketClient.webSocket = null
           }
+          if (code == CLOSE_CODE_CHANGED) {
+            if (forceLogoutHandled.compareAndSet(false, true)) {
+              onEvent(RadioSocketEvent.ForceLoggedOut(CODE_CHANGED_FALLBACK_MSG))
+            }
+            return
+          }
+          if (code == CLOSE_REPLACED_SESSION) {
+            return
+          }
           val intentional = closedIntentionally.get()
           val authRejected = code == CLOSE_AUTH_INVALID || code == CLOSE_RATE_LIMITED
-          if (!intentional && !authRejected) {
+          if (!intentional && !authRejected && !forceLogoutHandled.get()) {
             onEvent(RadioSocketEvent.Disconnected(unexpected = true, reason = reason))
           } else if (intentional) {
             onEvent(RadioSocketEvent.Disconnected(unexpected = false, reason = reason))
@@ -121,7 +132,7 @@ class RadioSocketClient(
             this@RadioSocketClient.webSocket = null
           }
           Log.w(TAG, "WebSocket failure: ${t.message}")
-          if (!closedIntentionally.get()) {
+          if (!closedIntentionally.get() && !forceLogoutHandled.get()) {
             onEvent(
               RadioSocketEvent.Disconnected(
                 unexpected = true,
@@ -143,10 +154,9 @@ class RadioSocketClient(
 
     when (json.optString("type")) {
       "auth_ok" -> {
-        authCompleted.set(true)
         val role = if (json.optString("role") == "admin") UserRole.ADMIN else UserRole.USER
         val clientId = json.optInt("clientId", 0)
-        val onlineCount = json.optInt("onlineCount", 1)
+        val onlineCount = json.optInt("onlineCount", 0)
         onEvent(RadioSocketEvent.Authenticated(role = role, clientId = clientId, onlineCount = onlineCount))
       }
 
@@ -155,9 +165,24 @@ class RadioSocketClient(
         onEvent(RadioSocketEvent.AuthFailed(message))
       }
 
+      "force_logout" -> {
+        if (forceLogoutHandled.compareAndSet(false, true)) {
+          val message = json.optString("message").ifBlank { CODE_CHANGED_FALLBACK_MSG }
+          onEvent(RadioSocketEvent.ForceLoggedOut(message))
+        }
+      }
+
       "room_state" -> {
         val onlineCount = json.optInt("onlineCount", 0)
-        onEvent(RadioSocketEvent.RoomStateUpdated(onlineCount))
+        val talkingCount = json.optInt("talkingCount", 0)
+        onEvent(RadioSocketEvent.RoomStateUpdated(onlineCount, talkingCount))
+      }
+
+      "tx_start" -> {
+        val senderId = json.optInt("senderId", 0)
+        if (senderId > 0) {
+          onEvent(RadioSocketEvent.SenderStarted(senderId))
+        }
       }
 
       "tx_stop" -> {
@@ -177,17 +202,20 @@ class RadioSocketClient(
 
   fun sendAudioFrame(pcmBytes: ByteArray): Boolean {
     val ws = webSocket ?: return false
-    // Drop outgoing frame if network buffer backs up to keep end-to-end latency < 300ms
     if (ws.queueSize() > MAX_SEND_QUEUE_BYTES) {
       return false
     }
     return ws.send(pcmBytes.toByteString(0, pcmBytes.size))
   }
 
+  fun sendTxStart() {
+    val ws = webSocket ?: return
+    ws.send(JSONObject().put("type", "tx_start").toString())
+  }
+
   fun sendTxStop() {
     val ws = webSocket ?: return
-    val payload = JSONObject().put("type", "tx_stop").toString()
-    ws.send(payload)
+    ws.send(JSONObject().put("type", "tx_stop").toString())
   }
 
   fun sendUpdateUserCode(newCode: String): Boolean {
@@ -199,12 +227,15 @@ class RadioSocketClient(
     return ws.send(payload)
   }
 
-  fun disconnect(intentional: Boolean) {
+  fun disconnect(intentional: Boolean, sendLogoutFrame: Boolean = true) {
     closedIntentionally.set(intentional)
     val ws = webSocket
     webSocket = null
     if (ws != null) {
       try {
+        if (intentional && sendLogoutFrame) {
+          ws.send(JSONObject().put("type", "logout").toString())
+        }
         ws.close(1000, if (intentional) "Client disconnect" else "Reset")
       } catch (_: Exception) {
         ws.cancel()
@@ -213,15 +244,18 @@ class RadioSocketClient(
   }
 
   fun shutdown() {
-    disconnect(intentional = true)
+    disconnect(intentional = true, sendLogoutFrame = true)
     client.dispatcher.executorService.shutdown()
   }
 
   companion object {
     private const val TAG = "RadioSocketClient"
     private const val HEADER_BYTES = 4
-    private const val MAX_SEND_QUEUE_BYTES = 16384L
+    private const val MAX_SEND_QUEUE_BYTES = 24576L
     private const val CLOSE_AUTH_INVALID = 4003
+    private const val CLOSE_CODE_CHANGED = 4004
+    private const val CLOSE_REPLACED_SESSION = 4005
     private const val CLOSE_RATE_LIMITED = 4029
+    private const val CODE_CHANGED_FALLBACK_MSG = "کد ورود تغییر کرد. لطفاً کد جدید را وارد کنید."
   }
 }
