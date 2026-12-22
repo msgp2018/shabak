@@ -47,6 +47,8 @@ sealed interface RadioSocketEvent {
     val clientId: Int,
     val onlineCount: Int,
     val members: List<RoomMember>,
+    val floorSpeakerId: Int? = null,
+    val floorSpeakerLabel: String? = null,
   ) : RadioSocketEvent
 
   data class AuthFailed(val message: String) : RadioSocketEvent
@@ -55,6 +57,8 @@ sealed interface RadioSocketEvent {
     val onlineCount: Int,
     val talkingCount: Int,
     val members: List<RoomMember>,
+    val floorSpeakerId: Int? = null,
+    val floorSpeakerLabel: String? = null,
   ) : RadioSocketEvent
   data class AudioFrameReceived(
     val senderId: Int,
@@ -62,8 +66,9 @@ sealed interface RadioSocketEvent {
     val offset: Int,
     val length: Int,
   ) : RadioSocketEvent
-  data class SenderStarted(val senderId: Int) : RadioSocketEvent
+  data class SenderStarted(val senderId: Int, val speakerLabel: String? = null) : RadioSocketEvent
   data class SenderStopped(val senderId: Int) : RadioSocketEvent
+  data class TxBusy(val speakerId: Int?, val speakerLabel: String?, val message: String) : RadioSocketEvent
   data class UserCodeUpdated(val ok: Boolean, val message: String) : RadioSocketEvent
   data class AdminCodeUpdated(val ok: Boolean, val newCode: String, val message: String) : RadioSocketEvent
   data class ConnectionQualityUpdated(val percent: Int, val rttMs: Int) : RadioSocketEvent
@@ -233,6 +238,8 @@ class RadioSocketClient(
         val clientId = json.optInt("clientId", 0)
         val onlineCount = json.optInt("onlineCount", 0)
         val members = parseMembers(json)
+        val floorId = json.optInt("floorSpeakerId", 0).takeIf { it > 0 }
+        val floorLabel = json.optString("floorSpeakerLabel").takeIf { it.isNotBlank() }
         startRttProbe()
         onEvent(
           RadioSocketEvent.Authenticated(
@@ -240,6 +247,8 @@ class RadioSocketClient(
             clientId = clientId,
             onlineCount = onlineCount,
             members = members,
+            floorSpeakerId = floorId,
+            floorSpeakerLabel = floorLabel,
           )
         )
       }
@@ -277,13 +286,16 @@ class RadioSocketClient(
         val onlineCount = json.optInt("onlineCount", 0)
         val talkingCount = json.optInt("talkingCount", 0)
         val members = parseMembers(json)
-        onEvent(RadioSocketEvent.RoomStateUpdated(onlineCount, talkingCount, members))
+        val floorId = json.optInt("floorSpeakerId", 0).takeIf { it > 0 }
+        val floorLabel = json.optString("floorSpeakerLabel").takeIf { it.isNotBlank() }
+        onEvent(RadioSocketEvent.RoomStateUpdated(onlineCount, talkingCount, members, floorId, floorLabel))
       }
 
       "tx_start" -> {
         val senderId = json.optInt("senderId", 0)
+        val speakerLabel = json.optString("speakerLabel").takeIf { it.isNotBlank() }
         if (senderId > 0) {
-          onEvent(RadioSocketEvent.SenderStarted(senderId))
+          onEvent(RadioSocketEvent.SenderStarted(senderId, speakerLabel))
         }
       }
 
@@ -292,6 +304,13 @@ class RadioSocketClient(
         if (senderId > 0) {
           onEvent(RadioSocketEvent.SenderStopped(senderId))
         }
+      }
+
+      "tx_busy" -> {
+        val speakerId = json.optInt("speakerId", 0).takeIf { it > 0 }
+        val speakerLabel = json.optString("speakerLabel").takeIf { it.isNotBlank() }
+        val message = json.optString("message").ifBlank { "شبکه مشغول است" }
+        onEvent(RadioSocketEvent.TxBusy(speakerId, speakerLabel, message))
       }
 
       "update_user_code_result" -> {

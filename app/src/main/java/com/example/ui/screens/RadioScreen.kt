@@ -43,6 +43,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -177,6 +178,8 @@ fun RadioScreen(
   )
 
   val isReconnecting = !isConnected && uiState.connectionStatus == ConnectionStatus.CONNECTING
+  val isChannelBusy = isReceiving ||
+    (!uiState.isTransmitting && isConnected && uiState.activeSpeakerId != null && uiState.activeSpeakerId != uiState.selfClientId)
   val statusHeadline = when {
     isReconnecting && uiState.reconnectAttempt > 0 ->
       stringResource(R.string.status_reconnecting_attempt, uiState.reconnectAttempt)
@@ -186,9 +189,11 @@ fun RadioScreen(
       stringResource(R.string.ptt_offline)
     uiState.isTransmitting ->
       stringResource(R.string.ptt_transmitting)
-    effectiveRxCount > 1 ->
+    isChannelBusy && effectiveRxCount > 1 ->
       stringResource(R.string.ptt_receiving_multi, effectiveRxCount)
-    effectiveRxCount == 1 ->
+    isChannelBusy && !uiState.activeSpeakerLabel.isNullOrBlank() ->
+      stringResource(R.string.ptt_receiving_who, uiState.activeSpeakerLabel)
+    isChannelBusy ->
       stringResource(R.string.ptt_receiving)
     else ->
       stringResource(R.string.ptt_standby)
@@ -198,7 +203,7 @@ fun RadioScreen(
     isReconnecting -> "RETRY"
     !isConnected -> "OFF"
     uiState.isTransmitting -> "TX"
-    isReceiving -> "RX"
+    isChannelBusy -> "BUSY"
     else -> "LIVE"
   }
 
@@ -206,7 +211,7 @@ fun RadioScreen(
     isReconnecting -> stringResource(R.string.status_connecting)
     !isConnected -> stringResource(R.string.ptt_mode_off)
     uiState.isTransmitting -> stringResource(R.string.ptt_mode_tx)
-    isReceiving -> stringResource(R.string.ptt_mode_rx)
+    isChannelBusy -> stringResource(R.string.ptt_mode_rx)
     else -> stringResource(R.string.ptt_mode_idle)
   }
 
@@ -368,9 +373,29 @@ fun RadioScreen(
 
           LiveSpectrumBar(
             level = activeLevel,
-            isActive = uiState.isTransmitting || isReceiving,
+            isActive = uiState.isTransmitting || isChannelBusy,
             barColor = statusColor,
           )
+
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("encrypted_notice_badge"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Lock,
+              contentDescription = null,
+              tint = SignalGreen.copy(alpha = 0.85f),
+              modifier = Modifier.size(13.dp),
+            )
+            Text(
+              text = stringResource(R.string.ptt_encrypted_notice),
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+              color = SignalGreen.copy(alpha = 0.9f),
+            )
+          }
         }
       }
 
@@ -399,7 +424,7 @@ fun RadioScreen(
           ringSize = ringSize,
           isConnected = isConnected,
           isTransmitting = uiState.isTransmitting,
-          isReceiving = isReceiving,
+          isReceiving = isChannelBusy,
           audioLevel = activeLevel,
           hasMicPermission = hasMicPermission,
           onRequestMicPermission = onRequestMicPermission,
@@ -494,6 +519,39 @@ fun RadioScreen(
                   color = TransmitAmber,
                 )
               }
+            }
+          }
+        }
+
+        AnimatedVisibility(
+          visible = uiState.channelBusyBanner != null,
+          enter = fadeIn(),
+          exit = fadeOut(),
+        ) {
+          Surface(
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("channel_busy_banner"),
+            shape = RoundedCornerShape(12.dp),
+            color = WarningYellow.copy(alpha = 0.16f),
+            border = BorderStroke(1.dp, WarningYellow.copy(alpha = 0.65f)),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Lock,
+                contentDescription = null,
+                tint = WarningYellow,
+                modifier = Modifier.size(18.dp),
+              )
+              Text(
+                text = uiState.channelBusyBanner.orEmpty(),
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                color = TextPrimary,
+              )
             }
           }
         }
@@ -930,11 +988,13 @@ private fun TacticalPttControl(
           text = when {
             !isConnected -> stringResource(R.string.status_disconnected)
             isTransmitting -> stringResource(R.string.ptt_transmitting)
+            isReceiving -> stringResource(R.string.ptt_channel_busy_button)
             else -> stringResource(R.string.ptt_hold_to_talk)
           },
           style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
           color = when {
             isTransmitting -> CarbonBg
+            isReceiving -> ReceiveCyan
             !isConnected -> TextSecondary
             else -> TextPrimary
           },
@@ -945,7 +1005,7 @@ private fun TacticalPttControl(
           Spacer(modifier = Modifier.height(4.dp))
           CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Text(
-              text = "PTT",
+              text = if (isReceiving) "BUSY" else "PTT",
               style = MaterialTheme.typography.labelSmall.copy(
                 letterSpacing = 2.4.sp,
                 fontWeight = FontWeight.Bold,

@@ -47,6 +47,7 @@ class TacticalTonePlayer(context: Context) {
   private val txStopPcm = buildRogerBeep()
   private val rxStartPcm = buildRxIncomingChime()
   private val errorAlarmPcm = buildDisconnectAlarm()
+  private val busyAlarmPcm = buildChannelBusyTone()
   private val confirmPcm = buildConfirmChime()
 
   private val vibrator: Vibrator? = run {
@@ -84,6 +85,10 @@ class TacticalTonePlayer(context: Context) {
 
   fun playDisconnectError() {
     enqueueCue(errorAlarmPcm, isAlarm = true, fallbackTone = ToneGenerator.TONE_PROP_NACK, fallbackMs = 300)
+  }
+
+  fun playChannelBusy() {
+    enqueueCue(busyAlarmPcm, isAlarm = false, fallbackTone = ToneGenerator.TONE_SUP_BUSY, fallbackMs = 260)
   }
 
   fun playConfirm() {
@@ -242,6 +247,12 @@ class TacticalTonePlayer(context: Context) {
     vibrateWaveform(timings = timings, amplitudes = amplitudes)
   }
 
+  fun vibrateBusy() {
+    val timings = longArrayOf(0L, 70L, 60L, 70L)
+    val amplitudes = intArrayOf(0, 210, 0, 210)
+    vibrateWaveform(timings = timings, amplitudes = amplitudes)
+  }
+
   private fun vibrateOneShot(durationMs: Long, amplitude: Int, isIncoming: Boolean) {
     val v = vibrator ?: return
     if (released || !v.hasVibrator()) return
@@ -351,6 +362,18 @@ class TacticalTonePlayer(context: Context) {
         silenceSegment(36),
         toneSegment(freqHz = 493.9, durationMs = 210, gain = 0.94, bellDecay = true),
         silenceSegment(70),
+      )
+    )
+  }
+
+  // Distinct classic busy-line double tone (channel occupied)
+  private fun buildChannelBusyTone(): ShortArray {
+    return concat(
+      listOf(
+        toneSegment(freqHz = 480.0, durationMs = 110, gain = 0.88),
+        silenceSegment(60),
+        toneSegment(freqHz = 480.0, durationMs = 110, gain = 0.88, bellDecay = true),
+        silenceSegment(40),
       )
     )
   }

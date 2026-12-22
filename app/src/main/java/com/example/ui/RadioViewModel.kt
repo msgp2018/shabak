@@ -43,6 +43,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
   private var pendingBiometricCode: String? = null
   private var lastLoginUsedBiometric: Boolean = false
   private var txTimerJob: Job? = null
+  private var busyBannerJob: Job? = null
   private var authTimeoutJob: Job? = null
   private var authRetryCount: Int = 0
   private var pendingRetryJob: Job? = null
@@ -278,6 +279,22 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
     if (state.isTransmitting) return
 
+    // Half-duplex busy lock: refuse transmission when another user holds the channel
+    val otherSpeakerActive =
+      (state.activeSpeakerId != null && state.activeSpeakerId != state.selfClientId) ||
+        state.activeRxSpeakers > 0 ||
+        state.serverTalkingCount > 0
+    if (otherSpeakerActive) {
+      showChannelBusy(
+        message = if (!state.activeSpeakerLabel.isNullOrBlank()) {
+          appContext.getString(R.string.ptt_receiving_who, state.activeSpeakerLabel)
+        } else {
+          appContext.getString(R.string.ptt_channel_busy_detail)
+        }
+      )
+      return
+    }
+
     // Signal server and play chirp/vibration INSTANTLY before blocking on AudioRecord startup
     socketClient.sendTxStart()
     tonePlayer.playTxStart()
@@ -307,6 +324,17 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         val elapsed = SystemClock.elapsedRealtime() - startedAt
         _uiState.update { if (it.isTransmitting) it.copy(txElapsedMs = elapsed) else it }
       }
+    }
+  }
+
+  private fun showChannelBusy(message: String) {
+    tonePlayer.playChannelBusy()
+    tonePlayer.vibrateBusy()
+    busyBannerJob?.cancel()
+    _uiState.update { it.copy(channelBusyBanner = message) }
+    busyBannerJob = viewModelScope.launch {
+      delay(2_400L)
+      _uiState.update { it.copy(channelBusyBanner = null) }
     }
   }
 
@@ -485,8 +513,10 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     authTimeoutJob?.cancel()
     pendingRetryJob?.cancel()
     autoReconnectJob?.cancel()
+    busyBannerJob?.cancel()
     reconnectAttemptCount = 0
     activeRemoteIds.clear()
+    audioEngine.setEncryptionKey(null)
     audioEngine.stopAll()
     socketClient.disconnect(intentional = true, sendLogoutFrame = true)
     sessionCode = null
@@ -631,9 +661,11 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
           }
 
           val targetScreen = if (event.role == UserRole.ADMIN) {
+            audioEngine.setEncryptionKey(null)
             audioEngine.stopAll()
             AppScreen.Admin
           } else {
+            audioEngine.setEncryptionKey(sessionCode)
             audioEngine.startPlayback()
             tonePlayer.playConfirm()
             AppScreen.Radio
@@ -659,7 +691,10 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
               connectionStatus = ConnectionStatus.CONNECTED,
               selfClientId = event.clientId,
               onlineCount = event.onlineCount,
-              serverTalkingCount = 0,
+              serverTalkingCount = if (event.floorSpeakerId != null && event.floorSpeakerId != event.clientId) 1 else 0,
+              activeSpeakerId = event.floorSpeakerId?.takeIf { id -> id != event.clientId },
+              activeSpeakerLabel = event.floorSpeakerLabel?.takeIf { event.floorSpeakerId != event.clientId },
+              channelBusyBanner = null,
               members = event.members,
               isAutoReconnecting = false,
               reconnectAttempt = 0,
@@ -730,9 +765,17 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
         is RadioSocketEvent.RoomStateUpdated -> {
           _uiState.update {
+            val otherSpeakerId = event.floorSpeakerId?.takeIf { id -> id != it.selfClientId }
+            val otherSpeakerLabel = if (otherSpeakerId != null) {
+              event.floorSpeakerLabel ?: event.members.firstOrNull { m -> m.id == otherSpeakerId }?.label
+            } else {
+              null
+            }
             it.copy(
               onlineCount = event.onlineCount,
               serverTalkingCount = event.talkingCount,
+              activeSpeakerId = otherSpeakerId,
+              activeSpeakerLabel = otherSpeakerLabel,
               members = event.members,
             )
           }
@@ -748,7 +791,10 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
               }
             }
             _uiState.update { state ->
+              val label = event.speakerLabel ?: state.members.firstOrNull { m -> m.id == event.senderId }?.label
               state.copy(
+                activeSpeakerId = event.senderId,
+                activeSpeakerLabel = label,
                 members = state.members.map { m ->
                   if (m.id == event.senderId) m.copy(status = MemberStatus.TALKING) else m
                 }
@@ -761,7 +807,10 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
           activeRemoteIds.remove(event.senderId)
           audioEngine.removeSender(event.senderId)
           _uiState.update { state ->
+            val clearFloor = state.activeSpeakerId == event.senderId
             state.copy(
+              activeSpeakerId = if (clearFloor) null else state.activeSpeakerId,
+              activeSpeakerLabel = if (clearFloor) null else state.activeSpeakerLabel,
               members = state.members.map { m ->
                 if (m.id == event.senderId && m.status == MemberStatus.TALKING) {
                   m.copy(status = MemberStatus.ONLINE)
@@ -771,6 +820,23 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
               }
             )
           }
+        }
+
+        is RadioSocketEvent.TxBusy -> {
+          stopTransmitting(playTone = false)
+          _uiState.update { state ->
+            state.copy(
+              activeSpeakerId = event.speakerId ?: state.activeSpeakerId,
+              activeSpeakerLabel = event.speakerLabel ?: state.activeSpeakerLabel,
+            )
+          }
+          showChannelBusy(
+            if (!event.speakerLabel.isNullOrBlank()) {
+              appContext.getString(R.string.ptt_receiving_who, event.speakerLabel)
+            } else {
+              event.message.ifBlank { appContext.getString(R.string.ptt_channel_busy_detail) }
+            }
+          )
         }
 
         is RadioSocketEvent.UserCodeUpdated -> {
@@ -919,7 +985,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     authTimeoutJob?.cancel()
     pendingRetryJob?.cancel()
     autoReconnectJob?.cancel()
+    busyBannerJob?.cancel()
     txTimerJob?.cancel()
+    audioEngine.setEncryptionKey(null)
     audioEngine.stopAll()
     socketClient.shutdown()
     tonePlayer.release()

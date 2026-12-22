@@ -61,6 +61,11 @@ class PttAudioEngine(
   }
 
   private val senderStreams = ConcurrentHashMap<Int, SenderStream>()
+  private val audioCipher = E2eAudioCipher()
+
+  fun setEncryptionKey(passcode: String?) {
+    audioCipher.setRoomPasscode(passcode)
+  }
 
   fun setMuted(muted: Boolean) {
     isMuted.set(muted)
@@ -274,8 +279,22 @@ class PttAudioEngine(
     val stream = senderStreams.getOrPut(senderId) { SenderStream() }
     stream.lastFrameTimeMs = System.currentTimeMillis()
 
-    if (ImaAdpcmCodec.isAdpcmFrame(pcmBytes, offset, length)) {
-      val decoded = ImaAdpcmCodec.decode(pcmBytes, offset, length)
+    val payloadBytes: ByteArray
+    val payloadOffset: Int
+    val payloadLength: Int
+    if (E2eAudioCipher.isEncryptedFrame(pcmBytes, offset, length)) {
+      val decrypted = audioCipher.decrypt(pcmBytes, offset, length) ?: return
+      payloadBytes = decrypted
+      payloadOffset = 0
+      payloadLength = decrypted.size
+    } else {
+      payloadBytes = pcmBytes
+      payloadOffset = offset
+      payloadLength = length
+    }
+
+    if (ImaAdpcmCodec.isAdpcmFrame(payloadBytes, payloadOffset, payloadLength)) {
+      val decoded = ImaAdpcmCodec.decode(payloadBytes, payloadOffset, payloadLength)
       var sampleIdx = 0
       while (sampleIdx < decoded.size) {
         val chunkLen = minOf(FRAME_SAMPLES, decoded.size - sampleIdx)
@@ -289,15 +308,15 @@ class PttAudioEngine(
         sampleIdx += chunkLen
       }
     } else {
-      val totalSamples = length / 2
+      val totalSamples = payloadLength / 2
       var sampleIdx = 0
       while (sampleIdx < totalSamples) {
         val chunkSamples = minOf(FRAME_SAMPLES, totalSamples - sampleIdx)
         val samples = ShortArray(chunkSamples)
-        var bytePos = offset + sampleIdx * 2
+        var bytePos = payloadOffset + sampleIdx * 2
         for (i in 0 until chunkSamples) {
-          val low = pcmBytes[bytePos].toInt() and 0xFF
-          val high = pcmBytes[bytePos + 1].toInt()
+          val low = payloadBytes[bytePos].toInt() and 0xFF
+          val high = payloadBytes[bytePos + 1].toInt()
           samples[i] = ((high shl 8) or low).toShort()
           bytePos += 2
         }
@@ -442,9 +461,10 @@ class PttAudioEngine(
             }
             firstFrame = false
 
-            // Compress 640 bytes -> 166 bytes (4x faster transmission over mobile/slow networks)
+            // Compress 640 bytes -> 166 bytes, then encrypt end-to-end (196 bytes even!)
             val compressed = ImaAdpcmCodec.encode(dspSamples, FRAME_SAMPLES)
-            onAudioFrameCaptured(compressed)
+            val encrypted = audioCipher.encrypt(compressed)
+            onAudioFrameCaptured(encrypted)
 
             val now = System.currentTimeMillis()
             if (now - lastLevelReportMs >= LEVEL_REPORT_MS) {

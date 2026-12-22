@@ -29,7 +29,7 @@ const MAX_AUDIO_CHUNK_BYTES = 8192;
 const MAX_USER_BUFFERED_BYTES = 24576; // Tight buffer drops stale audio immediately for low latency
 const AUTH_TIMEOUT_MS = 15000;
 const HEARTBEAT_INTERVAL_MS = 8000; // Fast dead-connection cleanup for accurate online count
-const TX_TIMEOUT_MS = 500; // Clear active speaker state promptly after speech ends
+const TX_TIMEOUT_MS = 650; // Hold floor cleanly across minor mobile jitter before auto-release
 const RECONNECT_GRACE_MS = 45_000; // Show 'reconnecting' briefly after unexpected drop
 const OFFLINE_RETENTION_MS = 5 * 60_000; // Keep recently disconnected entries briefly
 const MAX_MEMBERS_LIST = 40;
@@ -190,6 +190,55 @@ const userByDevice = new Map(); // deviceId -> ws
 const memberRecords = new Map(); // memberKey -> { key, id, number, label, status, lastChangedMs }
 const allClients = new Set(); // Users + Admins
 const activeSpeakers = new Map(); // clientId -> lastAudioTimestampMs
+let floorSpeakerId = null; // Single-speaker half-duplex floor lock
+let floorSpeakerLabel = null;
+const busyNotifyCooldown = new Map(); // clientId -> lastTxBusySentMs
+
+function getMemberLabelByClientId(clientId) {
+  if (!clientId) return null;
+  for (const rec of memberRecords.values()) {
+    if (rec.id === clientId) return rec.label;
+  }
+  return null;
+}
+
+function releaseFloor(clientId) {
+  if (floorSpeakerId === clientId) {
+    floorSpeakerId = null;
+    floorSpeakerLabel = null;
+    return true;
+  }
+  return false;
+}
+
+function getValidFloorHolder() {
+  if (floorSpeakerId == null) return null;
+  const lastTs = activeSpeakers.get(floorSpeakerId);
+  if (lastTs == null || Date.now() - lastTs > TX_TIMEOUT_MS) {
+    activeSpeakers.delete(floorSpeakerId);
+    setMemberStatusByClientId(floorSpeakerId, 'online');
+    const expiredId = floorSpeakerId;
+    floorSpeakerId = null;
+    floorSpeakerLabel = null;
+    broadcastTxEvent('tx_stop', expiredId);
+    return null;
+  }
+  return { id: floorSpeakerId, label: floorSpeakerLabel || getMemberLabelByClientId(floorSpeakerId) };
+}
+
+function sendTxBusy(ws, holder) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const now = Date.now();
+  const prev = busyNotifyCooldown.get(ws.clientId) || 0;
+  if (now - prev < 350) return;
+  busyNotifyCooldown.set(ws.clientId, now);
+  sendJson(ws, {
+    type: 'tx_busy',
+    speakerId: holder.id,
+    speakerLabel: holder.label || undefined,
+    message: 'شبکه مشغول است',
+  });
+}
 
 function allocateClientId() {
   const id = nextClientId;
@@ -313,10 +362,13 @@ function broadcastRoomState() {
     }
   }
 
+  const holder = getValidFloorHolder();
   const msg = JSON.stringify({
     type: 'room_state',
     onlineCount: userClients.size,
     talkingCount: activeSpeakers.size,
+    floorSpeakerId: holder ? holder.id : null,
+    floorSpeakerLabel: holder ? holder.label : null,
     members: buildMembersList(),
   });
 
@@ -327,8 +379,12 @@ function broadcastRoomState() {
   }
 }
 
-function broadcastTxEvent(type, senderId) {
-  const msg = JSON.stringify({ type, senderId });
+function broadcastTxEvent(type, senderId, speakerLabel = null) {
+  const payload = { type, senderId };
+  if (speakerLabel) {
+    payload.speakerLabel = speakerLabel;
+  }
+  const msg = JSON.stringify(payload);
   for (const client of userClients) {
     if (client.clientId !== senderId && client.readyState === WebSocket.OPEN) {
       client.send(msg, { binary: false });
@@ -346,7 +402,8 @@ function removeAuthenticatedClient(ws, reason = 'unexpected') {
     if (ws.deviceId && userByDevice.get(ws.deviceId) === ws) {
       userByDevice.delete(ws.deviceId);
     }
-    if (activeSpeakers.delete(ws.clientId)) {
+    busyNotifyCooldown.delete(ws.clientId);
+    if (activeSpeakers.delete(ws.clientId) | releaseFloor(ws.clientId)) {
       broadcastTxEvent('tx_stop', ws.clientId);
     }
     if (reason === 'logout') {
@@ -393,6 +450,9 @@ function kickAllUsersForCodeChange() {
     }
   }
 
+  floorSpeakerId = null;
+  floorSpeakerLabel = null;
+  busyNotifyCooldown.clear();
   memberRecords.clear();
   nextUserNumber = 1;
   broadcastRoomState();
@@ -438,11 +498,20 @@ function broadcastAudioFrame(sender, pcmBuffer) {
   }
 
   const now = Date.now();
-  const isNewBurst = !activeSpeakers.has(sender.clientId);
+  const holder = getValidFloorHolder();
+  if (holder && holder.id !== sender.clientId) {
+    // Half-duplex lock: reject concurrent speaker so the channel never collides
+    sendTxBusy(sender, holder);
+    return;
+  }
+
+  const isNewBurst = floorSpeakerId !== sender.clientId;
+  floorSpeakerId = sender.clientId;
+  floorSpeakerLabel = getMemberLabelByClientId(sender.clientId);
   activeSpeakers.set(sender.clientId, now);
 
-  // Wire format: [4-byte uint32BE senderId][PCM16 LE mono samples]
-  // Forward the raw voice packet FIRST so the very first syllable never waits behind JSON updates
+  // Wire format: [4-byte uint32BE senderId][encrypted ADPCM/PCM16 payload]
+  // Forward the raw packet FIRST so the very first syllable never waits behind JSON updates
   const packet = Buffer.allocUnsafe(4 + pcmBuffer.length);
   packet.writeUInt32BE(sender.clientId, 0);
   pcmBuffer.copy(packet, 4);
@@ -456,7 +525,7 @@ function broadcastAudioFrame(sender, pcmBuffer) {
 
   if (isNewBurst) {
     setMemberStatusByKey(sender.memberKey, 'talking');
-    broadcastTxEvent('tx_start', sender.clientId);
+    broadcastTxEvent('tx_start', sender.clientId, floorSpeakerLabel);
     broadcastRoomState();
   }
 }
@@ -620,11 +689,14 @@ wss.on('connection', (ws, req) => {
         upsertMemberOnline(ws);
         pruneClosedClients();
 
+        const holder = getValidFloorHolder();
         sendJson(ws, {
           type: 'auth_ok',
           role: 'user',
           clientId: ws.clientId,
           onlineCount: userClients.size,
+          floorSpeakerId: holder ? holder.id : null,
+          floorSpeakerLabel: holder ? holder.label : null,
           members: buildMembersList(),
         });
         broadcastRoomState();
@@ -660,15 +732,23 @@ wss.on('connection', (ws, req) => {
     }
 
     if (msg.type === 'tx_start' && ws.role === 'user') {
+      const holder = getValidFloorHolder();
+      if (holder && holder.id !== ws.clientId) {
+        sendTxBusy(ws, holder);
+        return;
+      }
+      floorSpeakerId = ws.clientId;
+      floorSpeakerLabel = getMemberLabelByClientId(ws.clientId);
       activeSpeakers.set(ws.clientId, Date.now());
       setMemberStatusByKey(ws.memberKey, 'talking');
-      broadcastTxEvent('tx_start', ws.clientId);
+      broadcastTxEvent('tx_start', ws.clientId, floorSpeakerLabel);
       broadcastRoomState();
       return;
     }
 
     if (msg.type === 'tx_stop' && ws.role === 'user') {
       activeSpeakers.delete(ws.clientId);
+      releaseFloor(ws.clientId);
       setMemberStatusByKey(ws.memberKey, 'online');
       broadcastTxEvent('tx_stop', ws.clientId);
       broadcastRoomState();
@@ -840,6 +920,7 @@ const heartbeatTimer = setInterval(() => {
   for (const [id, ts] of activeSpeakers.entries()) {
     if (now - ts > TX_TIMEOUT_MS) {
       activeSpeakers.delete(id);
+      releaseFloor(id);
       setMemberStatusByClientId(id, 'online');
       broadcastTxEvent('tx_stop', id);
       stateChanged = true;
