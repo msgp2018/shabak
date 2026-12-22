@@ -19,7 +19,7 @@
     <string name="server_settings_title">تنظیمات سرور</string>
     <string name="server_settings_description">نشانی WebSocket سرور (مانند Render.com) را وارد کنید:</string>
     <string name="server_settings_label">نشانی سرور (wss:// یا ws://)</string>
-    <string name="server_settings_hint">wss://tactical-ptt.onrender.com</string>
+    <string name="server_settings_hint">wss://shabak.onrender.com</string>
     <string name="server_settings_save">ذخیره نشانی</string>
     <string name="server_settings_cancel">انصراف</string>
     <string name="server_settings_invalid_url">نشانی باید با wss:// یا ws:// شروع شود</string>
