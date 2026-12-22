@@ -103,7 +103,6 @@ class MainActivity : ComponentActivity() {
               uiState = uiState,
               onCodeChanged = viewModel::onCodeInputChanged,
               onSubmit = viewModel::submitLogin,
-              onSaveServerUrl = viewModel::updateServerUrl,
             )
 
             AppScreen.Radio -> RadioScreen(
