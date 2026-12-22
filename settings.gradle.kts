@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "دفترچه"
+rootProject.name = "Daftarche"
 
 include(":app")

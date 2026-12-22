@@ -10,7 +10,7 @@
     <string name="login_error_invalid_code">کد نامعتبر</string>
     <string name="login_error_empty_code">لطفاً کد عددی را وارد کنید</string>
     <string name="login_error_connection">خطا در اتصال به سرور. نشانی سرور یا اینترنت را بررسی کنید.</string>
-    <string name="login_error_server_not_configured">ابتدا نشانی سرور WebSocket را از دکمه تنظیمات وارد کنید.</string>
+    <string name="login_error_server_not_configured">خطا در پیکربندی سرور. لطفاً دوباره تلاش کنید.</string>
     <string name="login_error_timeout">پاسخی از سرور دریافت نشد. دوباره تلاش کنید.</string>
     <string name="login_show_code">نمایش کد</string>
     <string name="login_hide_code">مخفی کردن کد</string>

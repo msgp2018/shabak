@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.CheckCircleOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -120,7 +121,38 @@ fun AdminScreen(
           )
         }
 
-        ConnectionStatusPill(status = uiState.connectionStatus)
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          AnimatedVisibility(visible = uiState.connectionStatus == ConnectionStatus.CONNECTED) {
+            Surface(
+              modifier = Modifier.testTag("admin_online_count_badge"),
+              shape = RoundedCornerShape(50),
+              color = CarbonElevated.copy(alpha = 0.92f),
+              border = BorderStroke(1.dp, BevelLine),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.People,
+                  contentDescription = null,
+                  tint = TextSecondary,
+                  modifier = Modifier.size(16.dp),
+                )
+                Text(
+                  text = stringResource(R.string.online_count_format, uiState.onlineCount),
+                  style = MaterialTheme.typography.labelMedium,
+                  color = TextPrimary,
+                )
+              }
+            }
+          }
+          ConnectionStatusPill(status = uiState.connectionStatus)
+        }
       }
 
       Column(
