@@ -1,0 +1,16 @@
+{
+  "name": "tactical-ptt-server",
+  "version": "1.0.0",
+  "description": "Low-latency WebSocket audio relay server for Tactical Push-to-Talk Android app",
+  "main": "server.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

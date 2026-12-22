@@ -1,0 +1,64 @@
+<resources>
+    <string name="app_name">دفترچه</string>
+
+    <!-- Login Screen -->
+    <string name="login_subtitle">ورود با کد اختصاصی</string>
+    <string name="login_code_label">کد ورود</string>
+    <string name="login_code_placeholder">کد عددی را وارد کنید</string>
+    <string name="login_submit">ورود</string>
+    <string name="login_connecting">در حال اتصال به سرور...</string>
+    <string name="login_error_invalid_code">کد نامعتبر</string>
+    <string name="login_error_empty_code">لطفاً کد عددی را وارد کنید</string>
+    <string name="login_error_connection">خطا در اتصال به سرور. نشانی سرور یا اینترنت را بررسی کنید.</string>
+    <string name="login_error_server_not_configured">ابتدا نشانی سرور WebSocket را از دکمه تنظیمات وارد کنید.</string>
+    <string name="login_error_timeout">پاسخی از سرور دریافت نشد. دوباره تلاش کنید.</string>
+    <string name="login_show_code">نمایش کد</string>
+    <string name="login_hide_code">مخفی کردن کد</string>
+
+    <!-- Server Settings Dialog -->
+    <string name="server_settings_title">تنظیمات سرور</string>
+    <string name="server_settings_description">نشانی WebSocket سرور (مانند Render.com) را وارد کنید:</string>
+    <string name="server_settings_label">نشانی سرور (wss:// یا ws://)</string>
+    <string name="server_settings_hint">wss://tactical-ptt.onrender.com</string>
+    <string name="server_settings_save">ذخیره نشانی</string>
+    <string name="server_settings_cancel">انصراف</string>
+    <string name="server_settings_invalid_url">نشانی باید با wss:// یا ws:// شروع شود</string>
+    <string name="cd_server_settings">تنظیمات سرور</string>
+
+    <!-- Radio / PTT Screen -->
+    <string name="status_connected">متصل</string>
+    <string name="status_connecting">در حال اتصال</string>
+    <string name="status_disconnected">قطع</string>
+    <string name="online_count_format">%1$d نفر آنلاین</string>
+    <string name="ptt_hold_to_talk">نگه دارید و صحبت کنید</string>
+    <string name="ptt_transmitting">در حال ارسال صدا...</string>
+    <string name="ptt_receiving">در حال دریافت صدا...</string>
+    <string name="ptt_receiving_multi">%1$d نفر در حال صحبت</string>
+    <string name="ptt_standby">آماده ارسال</string>
+    <string name="ptt_offline">ارتباط قطع است</string>
+    <string name="ptt_reconnect">اتصال مجدد</string>
+    <string name="ptt_codec_info">PCM 16kHz · 16-bit · Mono</string>
+    <string name="ptt_mic_permission_required">برای ارسال صدا، مجوز میکروفون لازم است</string>
+    <string name="ptt_mic_permission_grant">اعطای مجوز</string>
+    <string name="ptt_audio_error">خطا در دسترسی به میکروفون</string>
+    <string name="ptt_speaker_on">صدا فعال</string>
+    <string name="ptt_speaker_muted">بی‌صدا</string>
+    <string name="cd_ptt_button">دکمه فشاری صحبت کردن</string>
+    <string name="cd_disconnect_logout">خروج از اتاق</string>
+    <string name="cd_toggle_mute">تغییر وضعیت پخش صدا</string>
+    <string name="cd_connection_indicator">وضعیت اتصال</string>
+
+    <!-- Admin Screen -->
+    <string name="admin_title">پنل مدیریت</string>
+    <string name="admin_subtitle">تغییر کد ورود عادی در سمت سرور</string>
+    <string name="admin_fixed_notice">کد مادر ثابت است و قابل تغییر نیست.</string>
+    <string name="admin_new_code_label">کد عادی جدید</string>
+    <string name="admin_new_code_placeholder">عدد جدید (۴ تا ۱۲ رقم)</string>
+    <string name="admin_save">ذخیره</string>
+    <string name="admin_saving">در حال ذخیره...</string>
+    <string name="admin_save_success">کد عادی با موفقیت ذخیره شد</string>
+    <string name="admin_error_invalid_format">کد باید بین ۴ تا ۱۲ رقم عددی باشد</string>
+    <string name="admin_error_disconnected">ارتباط با سرور قطع است. لطفاً دوباره وارد شوید.</string>
+    <string name="admin_logout">خروج</string>
+    <string name="cd_admin_back">بازگشت و خروج</string>
+</resources>

@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: tactical-ptt-server
+    runtime: node
+    plan: free
+    rootDir: server
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ADMIN_CODE
+        sync: false
+      - key: USER_CODE
+        sync: false
+      - key: DATA_FILE
+        value: ./data/config.json

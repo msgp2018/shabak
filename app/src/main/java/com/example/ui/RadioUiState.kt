@@ -1,0 +1,41 @@
+package com.example.ui
+
+sealed interface AppScreen {
+  data object Login : AppScreen
+  data object Radio : AppScreen
+  data object Admin : AppScreen
+}
+
+enum class ConnectionStatus {
+  DISCONNECTED,
+  CONNECTING,
+  CONNECTED,
+}
+
+data class RadioUiState(
+  val screen: AppScreen = AppScreen.Login,
+  val serverUrl: String = "",
+  val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
+  val onlineCount: Int = 0,
+
+  // Login screen state
+  val codeInput: String = "",
+  val isAuthenticating: Boolean = false,
+  val loginError: String? = null,
+
+  // Radio PTT screen state
+  val isTransmitting: Boolean = false,
+  val txElapsedMs: Long = 0L,
+  val txAudioLevel: Float = 0f,
+  val activeRxSpeakers: Int = 0,
+  val rxAudioLevel: Float = 0f,
+  val isSpeakerMuted: Boolean = false,
+  val micPermissionMissing: Boolean = false,
+  val radioErrorBanner: String? = null,
+
+  // Admin screen state
+  val newCodeInput: String = "",
+  val isSavingCode: Boolean = false,
+  val adminMessage: String? = null,
+  val adminMessageIsError: Boolean = false,
+)

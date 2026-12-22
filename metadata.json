@@ -1,0 +1,6 @@
+{
+  "name": "دفترچه",
+  "description": "اپلیکیشن ارتباط صوتی لحظه‌ای (Push-to-Talk) با نام کاربری ساده و پنل مدیریت کد ورود در سمت سرور",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
