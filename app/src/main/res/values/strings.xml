@@ -91,4 +91,5 @@
     <string name="biometric_prompt_enroll_title">تأیید اثر انگشت</string>
     <string name="biometric_prompt_enroll_subtitle">برای فعال‌سازی ورود سریع، اثر انگشت خود را تأیید کنید</string>
     <string name="biometric_cancel">انصراف</string>
+    <string name="calculator_title">ماشین حساب</string>
 </resources>

@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -91,15 +92,10 @@ fun LoginScreen(
   onCodeChanged: (String) -> Unit,
   onSubmit: () -> Unit,
   onBiometricLoginClick: () -> Unit,
+  onBackToCalculator: () -> Unit,
 ) {
+  BackHandler { onBackToCalculator() }
   var showCode by remember { mutableStateOf(false) }
-
-  // Offer fingerprint prompt immediately on opening LoginScreen if previously enrolled
-  LaunchedEffect(uiState.biometricLoginAvailable) {
-    if (uiState.biometricLoginAvailable && !uiState.isAuthenticating && uiState.loginError == null) {
-      onBiometricLoginClick()
-    }
-  }
 
   Box(modifier = Modifier.fillMaxSize()) {
     TacticalBackdrop(accentTint = TransmitAmber.copy(alpha = 0.35f))

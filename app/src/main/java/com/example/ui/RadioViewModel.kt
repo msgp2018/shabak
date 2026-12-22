@@ -151,6 +151,25 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     socketClient.connectAndAuth(url, code, deviceId)
   }
 
+  fun unlockCalculator() {
+    _uiState.update {
+      it.copy(
+        screen = AppScreen.Login,
+        loginError = null,
+      )
+    }
+  }
+
+  fun lockToCalculator() {
+    _uiState.update {
+      it.copy(
+        screen = AppScreen.Calculator,
+        codeInput = "",
+        loginError = null,
+      )
+    }
+  }
+
   fun submitBiometricLogin() {
     val state = _uiState.value
     if (state.isAuthenticating) return
@@ -427,7 +446,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
   fun onAppBackgrounded() {
     isAppInForeground = false
     val state = _uiState.value
-    if (state.screen == AppScreen.Login && !state.isAuthenticating) {
+    if ((state.screen == AppScreen.Login || state.screen == AppScreen.Calculator) && !state.isAuthenticating) {
       return
     }
 
@@ -785,7 +804,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
           val current = _uiState.value
 
           // Auto-retry once on transient handshake failure while logging in (handles wake-up smoothly)
-          if (current.screen == AppScreen.Login &&
+          if ((current.screen == AppScreen.Login || current.screen == AppScreen.Calculator) &&
             current.isAuthenticating &&
             event.unexpected &&
             authRetryCount < 1
@@ -797,7 +816,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
               pendingRetryJob?.cancel()
               pendingRetryJob = viewModelScope.launch {
                 delay(900L)
-                if (_uiState.value.isAuthenticating && _uiState.value.screen == AppScreen.Login) {
+                if (_uiState.value.isAuthenticating &&
+                  (_uiState.value.screen == AppScreen.Login || _uiState.value.screen == AppScreen.Calculator)
+                ) {
                   startAuthTimeout()
                   socketClient.connectAndAuth(url, code, deviceId)
                 }
@@ -810,12 +831,13 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
           activeRemoteIds.clear()
           audioEngine.stopAll()
 
-          if (current.screen == AppScreen.Login) {
+          if (current.screen == AppScreen.Login || current.screen == AppScreen.Calculator) {
             if (event.unexpected) {
               tonePlayer.playDisconnectError()
             }
             _uiState.update {
               it.copy(
+                screen = AppScreen.Login,
                 isAuthenticating = false,
                 connectionStatus = ConnectionStatus.DISCONNECTED,
                 loginError = if (event.unexpected) {

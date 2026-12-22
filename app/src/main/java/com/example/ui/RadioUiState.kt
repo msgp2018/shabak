@@ -3,6 +3,7 @@ package com.example.ui
 import com.example.network.RoomMember
 
 sealed interface AppScreen {
+  data object Calculator : AppScreen
   data object Login : AppScreen
   data object Radio : AppScreen
   data object Admin : AppScreen
@@ -15,7 +16,7 @@ enum class ConnectionStatus {
 }
 
 data class RadioUiState(
-  val screen: AppScreen = AppScreen.Login,
+  val screen: AppScreen = AppScreen.Calculator,
   val serverUrl: String = "",
   val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
   val selfClientId: Int = 0,

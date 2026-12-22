@@ -43,6 +43,7 @@ import com.example.data.BiometricAuthStore
 import com.example.ui.AppScreen
 import com.example.ui.RadioViewModel
 import com.example.ui.screens.AdminScreen
+import com.example.ui.screens.CalculatorScreen
 import com.example.ui.screens.LoginScreen
 import com.example.ui.screens.RadioScreen
 import com.example.ui.theme.CarbonBg
@@ -124,6 +125,19 @@ class MainActivity : FragmentActivity() {
           }
 
           when (uiState.screen) {
+            AppScreen.Calculator -> CalculatorScreen(
+              biometricLoginAvailable = uiState.biometricLoginAvailable,
+              isAuthenticating = uiState.isAuthenticating,
+              onUnlockToLogin = viewModel::unlockCalculator,
+              onSilentBiometricTrigger = {
+                showBiometricPrompt(
+                  title = getString(R.string.calculator_title),
+                  subtitle = "",
+                  onAuthenticated = { viewModel.submitBiometricLogin() },
+                )
+              },
+            )
+
             AppScreen.Login -> LoginScreen(
               uiState = uiState,
               onCodeChanged = viewModel::onCodeInputChanged,
@@ -135,6 +149,7 @@ class MainActivity : FragmentActivity() {
                   onAuthenticated = { viewModel.submitBiometricLogin() },
                 )
               },
+              onBackToCalculator = viewModel::lockToCalculator,
             )
 
             AppScreen.Radio -> RadioScreen(
@@ -240,12 +255,14 @@ class MainActivity : FragmentActivity() {
       },
     )
 
-    val info = BiometricPrompt.PromptInfo.Builder()
+    val infoBuilder = BiometricPrompt.PromptInfo.Builder()
       .setTitle(title)
-      .setSubtitle(subtitle)
       .setNegativeButtonText(getString(R.string.biometric_cancel))
       .setAllowedAuthenticators(BiometricAuthStore.AUTHENTICATORS)
-      .build()
+    if (subtitle.isNotBlank()) {
+      infoBuilder.setSubtitle(subtitle)
+    }
+    val info = infoBuilder.build()
 
     try {
       prompt.authenticate(info)
