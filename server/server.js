@@ -12,8 +12,29 @@ const { WebSocketServer, WebSocket } = require('ws');
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const HOST = '0.0.0.0';
 
-const DEFAULT_ADMIN_CODE = String(process.env.ADMIN_CODE || '090174').trim();
-const DEFAULT_USER_CODE = String(process.env.USER_CODE || '88858885').trim();
+const FACTORY_ADMIN_CODE = '090174';
+const FACTORY_USER_CODE = '88858885';
+const ENV_ADMIN_CODE = process.env.ADMIN_CODE ? String(process.env.ADMIN_CODE).trim() : '';
+const ENV_USER_CODE = process.env.USER_CODE ? String(process.env.USER_CODE).trim() : '';
+const DEFAULT_ADMIN_CODE = ENV_ADMIN_CODE || FACTORY_ADMIN_CODE;
+const DEFAULT_USER_CODE = ENV_USER_CODE || FACTORY_USER_CODE;
+
+// Optional permanent cloud persistence backends (zero extra npm packages; uses Node 18 fetch)
+const UPSTASH_URL = String(process.env.UPSTASH_REDIS_REST_URL || '').trim().replace(/\/+$/, '');
+const UPSTASH_TOKEN = String(process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
+const UPSTASH_CONFIG_KEY = 'daftarche:ptt:config';
+
+const RENDER_API_KEY = String(process.env.RENDER_API_KEY || '').trim();
+const RENDER_SERVICE_ID = String(process.env.RENDER_SERVICE_ID || '').trim();
+
+function detectPersistenceMode() {
+  if (UPSTASH_URL && UPSTASH_TOKEN) return 'upstash';
+  if (RENDER_API_KEY && RENDER_SERVICE_ID) return 'render_env';
+  if (ENV_ADMIN_CODE || ENV_USER_CODE) return 'env_vars';
+  return 'ephemeral_disk';
+}
+
+const PERSISTENCE_MODE = detectPersistenceMode();
 
 // Confine persisted config file strictly inside the server directory
 const BASE_DIR = path.resolve(__dirname);
@@ -68,55 +89,211 @@ function hashHex(value) {
   return crypto.createHash('sha256').update(String(value), 'utf8').digest('hex');
 }
 
+function parseRevokedEnv() {
+  const raw = process.env.REVOKED_CODES_JSON;
+  if (!raw) return { user: [], admin: [] };
+  try {
+    const parsed = JSON.parse(raw);
+    return {
+      user: Array.isArray(parsed?.user) ? parsed.user.filter((h) => typeof h === 'string') : [],
+      admin: Array.isArray(parsed?.admin) ? parsed.admin.filter((h) => typeof h === 'string') : [],
+    };
+  } catch {
+    return { user: [], admin: [] };
+  }
+}
+
 function loadConfig() {
   let userCode = DEFAULT_USER_CODE;
   let adminCode = DEFAULT_ADMIN_CODE;
-  let revokedUserCodeHashes = [];
-  let revokedAdminCodeHashes = [];
+  const revokedEnv = parseRevokedEnv();
+  let revokedUserCodeHashes = [...revokedEnv.user];
+  let revokedAdminCodeHashes = [...revokedEnv.admin];
+
   try {
     if (fs.existsSync(DATA_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-      if (parsed && typeof parsed.userCode === 'string' && CODE_REGEX.test(parsed.userCode)) {
+      // Explicit env vars win over stale local disk files unless disk matches remote updates
+      if (!ENV_USER_CODE && parsed && typeof parsed.userCode === 'string' && CODE_REGEX.test(parsed.userCode)) {
         userCode = parsed.userCode;
       }
-      if (parsed && typeof parsed.adminCode === 'string' && CODE_REGEX.test(parsed.adminCode)) {
+      if (!ENV_ADMIN_CODE && parsed && typeof parsed.adminCode === 'string' && CODE_REGEX.test(parsed.adminCode)) {
         adminCode = parsed.adminCode;
       }
       if (parsed && Array.isArray(parsed.revokedUserCodeHashes)) {
-        revokedUserCodeHashes = parsed.revokedUserCodeHashes.filter((h) => typeof h === 'string');
+        revokedUserCodeHashes.push(...parsed.revokedUserCodeHashes.filter((h) => typeof h === 'string'));
       }
       if (parsed && Array.isArray(parsed.revokedAdminCodeHashes)) {
-        revokedAdminCodeHashes = parsed.revokedAdminCodeHashes.filter((h) => typeof h === 'string');
+        revokedAdminCodeHashes.push(...parsed.revokedAdminCodeHashes.filter((h) => typeof h === 'string'));
       }
       console.log('[config] Loaded persisted codes and revocation lists from disk.');
     }
   } catch (err) {
     console.warn('[config] Failed to read config file, falling back to defaults:', err.message);
   }
+
+  const userSet = new Set(revokedUserCodeHashes);
+  const adminSet = new Set(revokedAdminCodeHashes);
+
+  // If the owner replaced the factory defaults, keep the old defaults banned permanently
+  if (userCode !== FACTORY_USER_CODE) {
+    userSet.add(hashHex(FACTORY_USER_CODE));
+  }
+  if (adminCode !== FACTORY_ADMIN_CODE) {
+    adminSet.add(hashHex(FACTORY_ADMIN_CODE));
+  }
+
   return {
     userCode,
     adminCode,
-    revokedUserCodeHashes: new Set(revokedUserCodeHashes),
-    revokedAdminCodeHashes: new Set(revokedAdminCodeHashes),
+    revokedUserCodeHashes: userSet,
+    revokedAdminCodeHashes: adminSet,
   };
 }
 
-function persistConfig(userCode, adminCode) {
+function serializeConfigObject(userCode, adminCode) {
+  return {
+    userCode,
+    adminCode,
+    revokedUserCodeHashes: Array.from(revokedUserCodeHashes),
+    revokedAdminCodeHashes: Array.from(revokedAdminCodeHashes),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function persistConfigLocal(userCode, adminCode) {
   ensureParentDir(DATA_FILE);
   const tmpFile = `${DATA_FILE}.tmp`;
-  const payload = JSON.stringify(
-    {
-      userCode,
-      adminCode,
-      revokedUserCodeHashes: Array.from(revokedUserCodeHashes),
-      revokedAdminCodeHashes: Array.from(revokedAdminCodeHashes),
-      updatedAt: new Date().toISOString(),
-    },
-    null,
-    2
-  );
+  const payload = JSON.stringify(serializeConfigObject(userCode, adminCode), null, 2);
   fs.writeFileSync(tmpFile, payload, { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tmpFile, DATA_FILE);
+}
+
+async function loadFromUpstash() {
+  if (!(UPSTASH_URL && UPSTASH_TOKEN)) return false;
+  try {
+    const res = await fetch(`${UPSTASH_URL}/get/${encodeURIComponent(UPSTASH_CONFIG_KEY)}`, {
+      headers: { Authorization: `Bearer ${UPSTASH_TOKEN}` },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) {
+      console.warn(`[config] Upstash read returned HTTP ${res.status}`);
+      return false;
+    }
+    const body = await res.json();
+    if (!body || typeof body.result !== 'string' || !body.result) {
+      return false;
+    }
+    const parsed = JSON.parse(body.result);
+    if (parsed && typeof parsed.userCode === 'string' && CODE_REGEX.test(parsed.userCode)) {
+      currentUserCode = parsed.userCode;
+    }
+    if (parsed && typeof parsed.adminCode === 'string' && CODE_REGEX.test(parsed.adminCode)) {
+      currentAdminCode = parsed.adminCode;
+    }
+    if (parsed && Array.isArray(parsed.revokedUserCodeHashes)) {
+      for (const h of parsed.revokedUserCodeHashes) {
+        if (typeof h === 'string') revokedUserCodeHashes.add(h);
+      }
+    }
+    if (parsed && Array.isArray(parsed.revokedAdminCodeHashes)) {
+      for (const h of parsed.revokedAdminCodeHashes) {
+        if (typeof h === 'string') revokedAdminCodeHashes.add(h);
+      }
+    }
+    if (currentUserCode !== FACTORY_USER_CODE) revokedUserCodeHashes.add(hashHex(FACTORY_USER_CODE));
+    if (currentAdminCode !== FACTORY_ADMIN_CODE) revokedAdminCodeHashes.add(hashHex(FACTORY_ADMIN_CODE));
+    try {
+      persistConfigLocal(currentUserCode, currentAdminCode);
+    } catch {
+      // ignore local mirror errors
+    }
+    console.log('[config] Loaded permanent config from Upstash Redis.');
+    return true;
+  } catch (err) {
+    console.warn('[config] Failed to load config from Upstash:', err.message);
+    return false;
+  }
+}
+
+async function saveToUpstash(userCode, adminCode) {
+  const payload = JSON.stringify(serializeConfigObject(userCode, adminCode));
+  const res = await fetch(`${UPSTASH_URL}/set/${encodeURIComponent(UPSTASH_CONFIG_KEY)}`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${UPSTASH_TOKEN}`,
+      'Content-Type': 'text/plain; charset=utf-8',
+    },
+    body: payload,
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) {
+    throw new Error(`Upstash HTTP ${res.status}`);
+  }
+}
+
+async function putRenderEnvVar(key, value) {
+  const url = `https://api.render.com/v1/services/${encodeURIComponent(RENDER_SERVICE_ID)}/env-vars/${encodeURIComponent(key)}`;
+  const res = await fetch(url, {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${RENDER_API_KEY}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({ value: String(value) }),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Render API ${key} HTTP ${res.status}: ${errText.slice(0, 120)}`);
+  }
+}
+
+async function saveToRenderEnv(userCode, adminCode) {
+  const revokedJson = JSON.stringify({
+    user: Array.from(revokedUserCodeHashes),
+    admin: Array.from(revokedAdminCodeHashes),
+  });
+  await putRenderEnvVar('USER_CODE', userCode);
+  await putRenderEnvVar('ADMIN_CODE', adminCode);
+  await putRenderEnvVar('REVOKED_CODES_JSON', revokedJson);
+}
+
+/**
+ * Persists codes locally and (when configured) to permanent cloud storage so
+ * Render 24h container restarts NEVER reset codes back to defaults.
+ */
+async function persistConfig(userCode, adminCode) {
+  try {
+    persistConfigLocal(userCode, adminCode);
+  } catch (err) {
+    console.warn('[config] Failed to write local config mirror:', err.message);
+  }
+
+  if (PERSISTENCE_MODE === 'upstash') {
+    try {
+      await saveToUpstash(userCode, adminCode);
+      console.log('[config] Saved config permanently to Upstash Redis.');
+      return { permanent: true, mode: 'upstash' };
+    } catch (err) {
+      console.error('[config] Failed to save config to Upstash:', err.message);
+      return { permanent: false, mode: 'upstash', error: err.message };
+    }
+  }
+
+  if (PERSISTENCE_MODE === 'render_env') {
+    try {
+      await saveToRenderEnv(userCode, adminCode);
+      console.log('[config] Saved config permanently to Render environment variables.');
+      return { permanent: true, mode: 'render_env' };
+    } catch (err) {
+      console.error('[config] Failed to save config to Render API:', err.message);
+      return { permanent: false, mode: 'render_env', error: err.message };
+    }
+  }
+
+  return { permanent: false, mode: PERSISTENCE_MODE };
 }
 
 const initialConfig = loadConfig();
@@ -127,7 +304,7 @@ const revokedAdminCodeHashes = initialConfig.revokedAdminCodeHashes;
 
 try {
   if (!fs.existsSync(DATA_FILE)) {
-    persistConfig(currentUserCode, currentAdminCode);
+    persistConfigLocal(currentUserCode, currentAdminCode);
   }
 } catch (err) {
   console.warn('[config] Could not initialize config file (in-memory only):', err.message);
@@ -547,6 +724,7 @@ const server = http.createServer((req, res) => {
         service: 'tactical-ptt-server',
         onlineUsers: userClients.size,
         activeSpeakers: activeSpeakers.size,
+        persistenceMode: PERSISTENCE_MODE,
       })
     );
     return;
@@ -796,24 +974,25 @@ wss.on('connection', (ws, req) => {
 
       revokedUserCodeHashes.add(hashHex(currentUserCode));
       currentUserCode = newCode;
-      try {
-        persistConfig(currentUserCode, currentAdminCode);
-      } catch (err) {
-        console.warn('[config] Failed to persist updated user code:', err.message);
-      }
-
       const kickedCount = kickAllUsersForCodeChange();
 
-      sendJson(ws, {
-        type: 'update_user_code_result',
-        ok: true,
-        kickedCount,
-        message:
+      persistConfig(currentUserCode, currentAdminCode).then((saveResult) => {
+        const baseMsg =
           kickedCount > 0
             ? `کد جدید ذخیره شد، کد قبلی باطل و ${kickedCount} کاربر قبلی خارج شدند`
-            : 'کد عادی جدید ذخیره و کد قبلی باطل شد',
+            : 'کد عادی جدید ذخیره و کد قبلی باطل شد';
+        const suffix = saveResult.permanent
+          ? ' (ذخیره دائمی فعال است).'
+          : ' — هشدار: برای جلوگیری از برگشت پس از ریست شدن سرور، USER_CODE یا RENDER_API_KEY را در تنظیمات Render وارد کنید.';
+        sendJson(ws, {
+          type: 'update_user_code_result',
+          ok: true,
+          kickedCount,
+          permanent: saveResult.permanent,
+          message: baseMsg + suffix,
+        });
       });
-      console.log(`[admin] User passcode updated (kicked=${kickedCount})`);
+      console.log(`[admin] User passcode updated (kicked=${kickedCount}, mode=${PERSISTENCE_MODE})`);
       return;
     }
 
@@ -858,25 +1037,26 @@ wss.on('connection', (ws, req) => {
 
       revokedAdminCodeHashes.add(hashHex(currentAdminCode));
       currentAdminCode = newCode;
-      try {
-        persistConfig(currentUserCode, currentAdminCode);
-      } catch (err) {
-        console.warn('[config] Failed to persist updated admin code:', err.message);
-      }
-
       const kickedAdmins = kickOtherAdminsForMasterCodeChange(ws);
 
-      sendJson(ws, {
-        type: 'update_admin_code_result',
-        ok: true,
-        newCode,
-        kickedAdmins,
-        message:
+      persistConfig(currentUserCode, currentAdminCode).then((saveResult) => {
+        const baseMsg =
           kickedAdmins > 0
             ? `کد مادر ذخیره شد، رمز قبلی باطل و ${kickedAdmins} نشست قبلی بسته شد`
-            : 'کد مادر جدید ذخیره و رمز قبلی برای همیشه باطل شد',
+            : 'کد مادر جدید ذخیره و رمز قبلی برای همیشه باطل شد';
+        const suffix = saveResult.permanent
+          ? ' (ذخیره دائمی فعال است).'
+          : ' — هشدار: برای جلوگیری از برگشت پس از ریست شدن سرور، ADMIN_CODE یا RENDER_API_KEY را در تنظیمات Render وارد کنید.';
+        sendJson(ws, {
+          type: 'update_admin_code_result',
+          ok: true,
+          newCode,
+          kickedAdmins,
+          permanent: saveResult.permanent,
+          message: baseMsg + suffix,
+        });
       });
-      console.log(`[admin] Master passcode updated (kickedAdmins=${kickedAdmins}).`);
+      console.log(`[admin] Master passcode updated (kickedAdmins=${kickedAdmins}, mode=${PERSISTENCE_MODE}).`);
     }
   });
 
@@ -940,7 +1120,23 @@ wss.on('close', () => {
   clearInterval(heartbeatTimer);
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`Tactical PTT WebSocket server listening on ${HOST}:${PORT}`);
-  console.log(`Health endpoint: http://localhost:${PORT}/health`);
-});
+async function startServer() {
+  if (PERSISTENCE_MODE === 'upstash') {
+    const loaded = await loadFromUpstash();
+    if (!loaded) {
+      await persistConfig(currentUserCode, currentAdminCode);
+    }
+  } else if (PERSISTENCE_MODE === 'ephemeral_disk') {
+    console.warn(
+      '[config] WARNING: Running on ephemeral disk only! Codes will reset to defaults when Render restarts. ' +
+        'Set ADMIN_CODE + USER_CODE (and optionally RENDER_API_KEY + RENDER_SERVICE_ID or UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN) in Render Environment.'
+    );
+  }
+
+  server.listen(PORT, HOST, () => {
+    console.log(`Tactical PTT WebSocket server listening on ${HOST}:${PORT} (persistence=${PERSISTENCE_MODE})`);
+    console.log(`Health endpoint: http://localhost:${PORT}/health`);
+  });
+}
+
+startServer();

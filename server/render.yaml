@@ -15,5 +15,15 @@ services:
         sync: false
       - key: USER_CODE
         sync: false
+      - key: REVOKED_CODES_JSON
+        sync: false
+      - key: RENDER_API_KEY
+        sync: false
+      - key: RENDER_SERVICE_ID
+        sync: false
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
       - key: DATA_FILE
         value: ./data/config.json
