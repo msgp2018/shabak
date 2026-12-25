@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.Person
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
@@ -60,6 +62,7 @@ import com.example.ui.theme.BevelLine
 import com.example.ui.theme.CarbonElevated
 import com.example.ui.theme.CarbonHigh
 import com.example.ui.theme.CarbonSurface
+import com.example.ui.theme.ReceiveBlue
 import com.example.ui.theme.ReceiveCyan
 import com.example.ui.theme.SignalGreen
 import com.example.ui.theme.TextMuted
@@ -194,10 +197,11 @@ fun MemberStatusCardList(
         )
       } else {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-          members.forEach { member ->
+          members.distinctBy { it.id }.forEach { member ->
             MemberStatusRow(
               member = member,
               isSelf = member.id == selfClientId,
+              onCallClick = null,
             )
           }
         }
@@ -212,6 +216,8 @@ fun MembersBottomSheet(
   members: List<RoomMember>,
   selfClientId: Int,
   onlineCount: Int,
+  onCallMember: (RoomMember) -> Unit = {},
+  canInitiateCall: Boolean = true,
   onDismiss: () -> Unit,
 ) {
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -273,10 +279,22 @@ fun MembersBottomSheet(
         )
       } else {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-          members.forEach { member ->
+          members.distinctBy { it.id }.forEach { member ->
+            val callable = canInitiateCall &&
+              member.id != selfClientId &&
+              (member.status == MemberStatus.ONLINE || member.status == MemberStatus.TALKING) &&
+              !member.inCall
             MemberStatusRow(
               member = member,
               isSelf = member.id == selfClientId,
+              onCallClick = if (callable) {
+                {
+                  onCallMember(member)
+                  onDismiss()
+                }
+              } else {
+                null
+              },
             )
           }
         }
@@ -291,18 +309,20 @@ fun MembersBottomSheet(
 private fun MemberStatusRow(
   member: RoomMember,
   isSelf: Boolean,
+  onCallClick: (() -> Unit)? = null,
 ) {
   val statusColor by animateColorAsState(
     targetValue = memberStatusColor(member.status, isSelf),
     label = "rowStatusColor",
   )
   val pulse = rememberStatusPulse(
-    active = member.status == MemberStatus.TALKING || member.status == MemberStatus.RECONNECTING,
-    fast = member.status == MemberStatus.TALKING,
+    active = member.status == MemberStatus.TALKING || member.status == MemberStatus.IN_CALL || member.status == MemberStatus.RECONNECTING,
+    fast = member.status == MemberStatus.TALKING || member.status == MemberStatus.IN_CALL,
   )
   val statusLabel = stringResource(
     when (member.status) {
       MemberStatus.TALKING -> R.string.member_status_talking
+      MemberStatus.IN_CALL -> R.string.member_status_in_call
       MemberStatus.ONLINE -> R.string.member_status_online
       MemberStatus.RECONNECTING -> R.string.member_status_reconnecting
       MemberStatus.OFFLINE -> R.string.member_status_offline
@@ -311,6 +331,7 @@ private fun MemberStatusRow(
 
   val icon = when (member.status) {
     MemberStatus.TALKING -> Icons.Rounded.GraphicEq
+    MemberStatus.IN_CALL -> Icons.Rounded.Call
     MemberStatus.ONLINE -> Icons.Rounded.Person
     MemberStatus.RECONNECTING -> Icons.Rounded.Sync
     MemberStatus.OFFLINE -> Icons.Rounded.WifiOff
@@ -319,20 +340,20 @@ private fun MemberStatusRow(
   Surface(
     modifier = Modifier.fillMaxWidth(),
     shape = RoundedCornerShape(14.dp),
-    color = if (member.status == MemberStatus.TALKING) {
+    color = if (member.status == MemberStatus.TALKING || member.status == MemberStatus.IN_CALL) {
       statusColor.copy(alpha = 0.12f)
     } else {
       CarbonHigh.copy(alpha = 0.65f)
     },
     border = BorderStroke(
       1.dp,
-      if (member.status == MemberStatus.TALKING) statusColor.copy(alpha = 0.5f) else BevelLine,
+      if (member.status == MemberStatus.TALKING || member.status == MemberStatus.IN_CALL) statusColor.copy(alpha = 0.5f) else BevelLine,
     ),
   ) {
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 12.dp, vertical = 10.dp),
+        .padding(start = 12.dp, end = if (onCallClick != null) 4.dp else 12.dp, top = 8.dp, bottom = 8.dp),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -363,7 +384,7 @@ private fun MemberStatusRow(
             member.label
           },
           style = MaterialTheme.typography.bodyMedium.copy(
-            fontWeight = if (isSelf || member.status == MemberStatus.TALKING) {
+            fontWeight = if (isSelf || member.status == MemberStatus.TALKING || member.status == MemberStatus.IN_CALL) {
               FontWeight.Bold
             } else {
               FontWeight.Medium
@@ -375,30 +396,56 @@ private fun MemberStatusRow(
         )
       }
 
-      Spacer(modifier = Modifier.width(8.dp))
+      Spacer(modifier = Modifier.width(6.dp))
 
-      Surface(
-        shape = RoundedCornerShape(50),
-        color = statusColor.copy(alpha = 0.14f),
-        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.42f)),
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
       ) {
-        Row(
-          modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        Surface(
+          shape = RoundedCornerShape(50),
+          color = statusColor.copy(alpha = 0.14f),
+          border = BorderStroke(1.dp, statusColor.copy(alpha = 0.42f)),
         ) {
-          Box(
-            modifier = Modifier
-              .size(7.dp)
-              .alpha(pulse)
-              .background(statusColor, CircleShape)
-          )
-          Text(
-            text = statusLabel,
-            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-            color = statusColor,
-            maxLines = 1,
-          )
+          Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Box(
+              modifier = Modifier
+                .size(7.dp)
+                .alpha(pulse)
+                .background(statusColor, CircleShape)
+            )
+            Text(
+              text = statusLabel,
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+              color = statusColor,
+              maxLines = 1,
+            )
+          }
+        }
+
+        if (onCallClick != null) {
+          IconButton(
+            onClick = onCallClick,
+            modifier = Modifier.testTag("call_member_${member.number}"),
+          ) {
+            Box(
+              modifier = Modifier
+                .size(34.dp)
+                .background(SignalGreen.copy(alpha = 0.18f), CircleShape),
+              contentAlignment = Alignment.Center,
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Call,
+                contentDescription = stringResource(R.string.cd_direct_call),
+                tint = SignalGreen,
+                modifier = Modifier.size(18.dp),
+              )
+            }
+          }
         }
       }
     }
@@ -407,7 +454,8 @@ private fun MemberStatusRow(
 
 private fun memberStatusColor(status: MemberStatus, isSelf: Boolean): Color {
   return when (status) {
-    MemberStatus.TALKING -> if (isSelf) TransmitAmber else ReceiveCyan
+    MemberStatus.TALKING -> if (isSelf) SignalGreen else ReceiveBlue
+    MemberStatus.IN_CALL -> ReceiveBlue
     MemberStatus.ONLINE -> SignalGreen
     MemberStatus.RECONNECTING -> WarningYellow
     MemberStatus.OFFLINE -> AlertRed

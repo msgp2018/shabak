@@ -41,11 +41,29 @@ class ServerPreferences(context: Context) {
     prefs.edit().putBoolean(KEY_ALARM_MUTED, muted).apply()
   }
 
+  fun isBackgroundEnabled(): Boolean {
+    return prefs.getBoolean(KEY_BACKGROUND_ENABLED, false)
+  }
+
+  fun setBackgroundEnabled(enabled: Boolean) {
+    prefs.edit().putBoolean(KEY_BACKGROUND_ENABLED, enabled).apply()
+  }
+
+  fun getFallbackServerUrl(): String {
+    return prefs.getString(KEY_FALLBACK_SERVER_URL, "")?.trim().orEmpty()
+  }
+
+  fun setFallbackServerUrl(url: String) {
+    prefs.edit().putString(KEY_FALLBACK_SERVER_URL, url.trim()).apply()
+  }
+
   companion object {
     private const val PREFS_NAME = "tactical_ptt_prefs"
     private const val KEY_SERVER_URL = "ws_server_url"
+    private const val KEY_FALLBACK_SERVER_URL = "ws_fallback_server_url"
     private const val KEY_DEVICE_ID = "device_session_id"
     private const val KEY_ALARM_MUTED = "alarm_sounds_muted"
+    private const val KEY_BACKGROUND_ENABLED = "keep_alive_background_enabled"
     private const val LEGACY_PLACEHOLDER_URL = "wss://tactical-ptt-server.onrender.com"
 
     // Live Render.com WebSocket server URL

@@ -35,18 +35,27 @@
     <string name="ptt_standby">کانال آزاد · آماده ارسال</string>
     <string name="ptt_offline">ارتباط قطع است</string>
     <string name="ptt_reconnect">اتصال مجدد</string>
-    <string name="ptt_codec_info">AES-256 · ADPCM · 16kHz</string>
+    <string name="ptt_codec_info">رمزنگاری انتها به انتها فعال است</string>
     <string name="ptt_mode_tx">ارسال زنده و رمزنگاری‌شده روی کانال</string>
-    <string name="ptt_mode_rx">خط اشغال · پخش زنده از بلندگو</string>
-    <string name="ptt_mode_idle">دریافت و ارسال جهانی · آماده</string>
+    <string name="ptt_mode_rx">در حال دریافت صدا · پخش زنده</string>
+    <string name="ptt_mode_idle">دریافت و ارسال زنده · آماده</string>
     <string name="ptt_mode_off">بدون اتصال</string>
+    <string name="ptt_live_badge_standby">زنده</string>
+    <string name="ptt_live_badge_tx">ارسال</string>
+    <string name="ptt_live_badge_rx">دریافت</string>
+    <string name="ptt_live_badge_busy">اشغال</string>
+    <string name="ptt_live_badge_retry">اتصال</string>
+    <string name="ptt_live_badge_off">قطع</string>
+    <string name="ptt_audio_level_format">قدرت صدا: %1$d%%</string>
+    <string name="ptt_self_badge">شما: %1$s</string>
     <string name="ptt_mic_permission_required">برای ارسال صدا، مجوز میکروفون لازم است</string>
     <string name="ptt_mic_permission_grant">اعطای مجوز</string>
     <string name="ptt_audio_error">خطا در دسترسی به میکروفون</string>
     <string name="ptt_speaker_on">بلندگو</string>
     <string name="ptt_speaker_muted">بی‌صدا</string>
-    <string name="ptt_alarm_on">آلارم فعال</string>
-    <string name="ptt_alarm_muted">آلارم ساکت</string>
+    <string name="ptt_alarm_on">آلارم</string>
+    <string name="ptt_alarm_muted">آلارم خاموش</string>
+    <string name="ptt_direct_call_short">تماس مستقیم</string>
     <string name="connection_quality_format">%1$d%%</string>
     <string name="cd_ptt_button">دکمه فشاری صحبت کردن</string>
     <string name="cd_disconnect_logout">خروج از اتاق</string>
@@ -54,6 +63,68 @@
     <string name="cd_toggle_alarm">تغییر وضعیت صدای آلارم</string>
     <string name="cd_connection_indicator">وضعیت اتصال</string>
     <string name="cd_connection_quality">کیفیت اتصال</string>
+    <string name="cd_open_settings">تنظیمات پس‌زمینه و اعلان</string>
+    <string name="cd_direct_call">برقراری تماس مستقیم</string>
+
+    <!-- Direct Calling -->
+    <string name="direct_call_incoming_title">تماس مستقیم ورودی</string>
+    <string name="direct_call_incoming_from">%1$s در حال تماس با شماست</string>
+    <string name="direct_call_ringing_to">در حال تماس با %1$s...</string>
+    <string name="direct_call_active_with">تماس مستقیم با %1$s</string>
+    <string name="direct_call_active_hint">صدای شما فقط برای این کاربر ارسال می‌شود</string>
+    <string name="direct_call_accept">پاسخ</string>
+    <string name="direct_call_reject">رد تماس</string>
+    <string name="direct_call_end">پایان</string>
+    <string name="direct_call_cancel">لغو</string>
+    <string name="direct_call_connected_banner">تماس مستقیم با %1$s برقرار شد</string>
+    <string name="direct_call_rejected_msg">تماس مستقیم رد شد</string>
+    <string name="direct_call_disconnected_msg">طرف مقابل از شبکه قطع شد</string>
+    <string name="direct_call_ended_msg">تماس مستقیم پایان یافت</string>
+    <string name="direct_call_busy_error">در حال حاضر در تماس دیگری هستید</string>
+    <string name="dialer_title">شماره‌گیری تماس مستقیم</string>
+    <string name="dialer_subtitle_self">شماره شما: %1$s</string>
+    <string name="dialer_input_placeholder">شماره کاربر (مثلاً 101)</string>
+    <string name="dialer_online_users_label">کاربران آنلاین:</string>
+    <string name="dialer_no_other_users">در حال حاضر کاربر دیگری آنلاین نیست</string>
+    <string name="dialer_call_button">تماس</string>
+    <string name="dialer_call_button_number">تماس با %1$s</string>
+    <string name="dialer_clear">پاک</string>
+    <string name="dialer_backspace">حذف رقم</string>
+    <string name="dialer_open_list">لیست کاربران</string>
+    <string name="dialer_match_online">%1$s · آنلاین و آماده تماس</string>
+    <string name="dialer_match_talking">%1$s · آنلاین (در حال صحبت)</string>
+    <string name="dialer_match_busy">%1$s · خط مشغول تماس است</string>
+    <string name="dialer_match_offline">%1$s · آفلاین است</string>
+    <string name="dialer_match_reconnecting">%1$s · در حال اتصال مجدد</string>
+    <string name="dialer_match_unknown">کاربر %1$s · آماده استعلام و تماس</string>
+    <string name="dialer_self_error">نمی‌توانید با شماره خودتان تماس بگیرید</string>
+    <string name="dialer_invalid_number">لطفاً یک شماره معتبر (مثل 101) وارد کنید</string>
+    <string name="dialer_user_offline_msg">کاربر %1$d در حال حاضر آنلاین نیست</string>
+    <string name="dialer_user_busy_msg">خط کاربر %1$d مشغول تماس است</string>
+    <string name="dialer_hint_enter_number">شماره را وارد کنید یا از کاربران آنلاین انتخاب نمایید</string>
+    <string name="dialer_status_disconnected">ارتباط با سرور قطع است</string>
+
+    <!-- Background / Lock-screen Settings & Notifications -->
+    <string name="settings_title">تنظیمات پس‌زمینه و اعلان</string>
+    <string name="bg_mode_title">فعال بودن در پس‌زمینه</string>
+    <string name="bg_mode_desc">با خروج از برنامه یا قفل شدن گوشی، در صورت وصل بودن اینترنت، اتصال و اعلان تماس برقرار می‌ماند.</string>
+    <string name="bg_mode_enabled_toast">اجرای پس‌زمینه فعال شد</string>
+    <string name="bg_mode_disabled_toast">اجرای پس‌زمینه غیرفعال شد</string>
+    <string name="bg_battery_button">باز کردن تنظیمات باتری گوشی</string>
+    <string name="bg_battery_hint">برای قطع نشدن در زمان قفل بودن صفحه، در تنظیمات گوشی گزینه بدون محدودیت (Unrestricted) را برای «دفترچه» انتخاب کنید.</string>
+    <string name="bg_notif_grant_button">فعال‌سازی مجوز اعلان</string>
+    <string name="notif_channel_service">اتصال پس‌زمینه</string>
+    <string name="notif_channel_service_desc">نمایش وضعیت اتصال فعال در پس‌زمینه</string>
+    <string name="notif_channel_calls">تماس‌های مستقیم</string>
+    <string name="notif_channel_calls_desc">اعلان فوری هنگام تماس مستقیم کاربران</string>
+    <string name="notif_channel_presence">وضعیت کاربران</string>
+    <string name="notif_channel_presence_desc">اعلان آنلاین یا قطع شدن کاربران (۱۰۰، ۱۰۱ و ...)</string>
+    <string name="notif_service_standby">در حال آماده‌باش شبکه</string>
+    <string name="notif_service_online">متصل به شبکه · %1$d نفر آنلاین</string>
+    <string name="notif_incoming_call_title">تماس مستقیم</string>
+    <string name="notif_incoming_call_body">%1$s در حال تماس مستقیم است</string>
+    <string name="notif_member_online_title">ورود کاربر</string>
+    <string name="notif_member_offline_title">قطع ارتباط کاربر</string>
 
     <!-- Admin Screen -->
     <string name="admin_title">پنل مدیریت</string>
@@ -70,20 +141,29 @@
     <string name="admin_save_success">کد عادی با موفقیت ذخیره شد</string>
     <string name="admin_error_invalid_format">کد باید بین ۴ تا ۱۲ رقم عددی باشد</string>
     <string name="admin_error_disconnected">ارتباط با سرور قطع است. لطفاً دوباره وارد شوید.</string>
+    <string name="admin_server_section_title">آدرس سرور (پشتیبانی اینترنت داخلی)</string>
+    <string name="admin_server_desc">برای کار بدون فیلترشکن روی اینترنت داخلی، می‌توانید آدرس سرور ایرانی خود (با wss://) را به عنوان سرور اصلی یا پشتیبان وارد کنید.</string>
+    <string name="admin_primary_server_label">سرور اصلی</string>
+    <string name="admin_fallback_server_label">سرور پشتیبان / داخلی (اختیاری)</string>
+    <string name="admin_fallback_server_placeholder">wss://your-iran-server.ir</string>
+    <string name="admin_server_save">ذخیره آدرس سرور</string>
+    <string name="admin_server_saved">آدرس سرور ذخیره شد</string>
+    <string name="admin_server_invalid">آدرس سرور باید با wss:// یا ws:// شروع شود</string>
     <string name="admin_logout">خروج</string>
     <string name="cd_admin_back">بازگشت و خروج</string>
 
     <!-- Auto-reconnect & per-person status -->
     <string name="status_reconnecting_attempt">تلاش برای اتصال مجدد... (%1$d)</string>
     <string name="ptt_reconnect_now">تلاش فوری</string>
-    <string name="members_title">وضعیت اتصال افراد</string>
+    <string name="members_title">وضعیت کاربران و تماس مستقیم</string>
     <string name="members_empty">در حال حاضر کاربری متصل نیست</string>
     <string name="members_you_tag">شما</string>
     <string name="member_status_online">آنلاین</string>
     <string name="member_status_talking">در حال صحبت</string>
+    <string name="member_status_in_call">در تماس مستقیم</string>
     <string name="member_status_reconnecting">در حال اتصال مجدد</string>
     <string name="member_status_offline">قطع</string>
-    <string name="cd_open_members">نمایش وضعیت اتصال افراد</string>
+    <string name="cd_open_members">نمایش وضعیت اتصال افراد و تماس مستقیم</string>
 
     <!-- Biometric / Fingerprint login -->
     <string name="biometric_login_button">ورود با اثر انگشت</string>

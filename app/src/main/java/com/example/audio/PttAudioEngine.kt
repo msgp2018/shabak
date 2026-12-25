@@ -62,9 +62,14 @@ class PttAudioEngine(
 
   private val senderStreams = ConcurrentHashMap<Int, SenderStream>()
   private val audioCipher = E2eAudioCipher()
+  @Volatile private var highLatencyMode: Boolean = false
 
   fun setEncryptionKey(passcode: String?) {
     audioCipher.setRoomPasscode(passcode)
+  }
+
+  fun setHighLatencyMode(enabled: Boolean) {
+    highLatencyMode = enabled
   }
 
   fun setMuted(muted: Boolean) {
@@ -162,8 +167,10 @@ class PttAudioEngine(
             }
 
             if (!stream.startedPlaying) {
-              if (stream.queuedFrames.get() >= JITTER_START_FRAMES ||
-                (stream.queuedFrames.get() > 0 && nowMs - stream.lastFrameTimeMs > JITTER_FORCE_PLAY_MS)
+              val startThreshold = if (highLatencyMode) HIGH_LATENCY_START_FRAMES else JITTER_START_FRAMES
+              val forceDelay = if (highLatencyMode) HIGH_LATENCY_FORCE_PLAY_MS else JITTER_FORCE_PLAY_MS
+              if (stream.queuedFrames.get() >= startThreshold ||
+                (stream.queuedFrames.get() > 0 && nowMs - stream.lastFrameTimeMs > forceDelay)
               ) {
                 stream.startedPlaying = true
                 stream.missedFrames = 0
@@ -326,8 +333,9 @@ class PttAudioEngine(
       }
     }
 
-    // Strict queue cap (~60ms) drops stale frames so playback stays ultra-live
-    while (stream.queuedFrames.get() > MAX_QUEUE_FRAMES) {
+    // Adaptive queue cap keeps speech ultra-live on fast links and unbroken on lossy mobile links
+    val queueCap = if (highLatencyMode) HIGH_LATENCY_MAX_QUEUE_FRAMES else MAX_QUEUE_FRAMES
+    while (stream.queuedFrames.get() > queueCap) {
       if (stream.queue.poll() != null) {
         stream.queuedFrames.decrementAndGet()
       } else {
@@ -576,9 +584,12 @@ class PttAudioEngine(
     private const val IDLE_POLL_MS = 2L
     private const val JITTER_START_FRAMES = 1 // Start playing after just 1 frame (20ms!)
     private const val JITTER_FORCE_PLAY_MS = 12L
-    private const val MAX_MISSED_FRAMES = 2 // 40ms holdover grace
+    private const val HIGH_LATENCY_START_FRAMES = 2 // Smoother start on high-jitter cellular links
+    private const val HIGH_LATENCY_FORCE_PLAY_MS = 45L
+    private const val MAX_MISSED_FRAMES = 3 // 60ms holdover grace
     private const val MAX_QUEUE_FRAMES = 3 // Ultra-tight 60ms queue cap for minimal delay
-    private const val SENDER_TIMEOUT_MS = 350L
+    private const val HIGH_LATENCY_MAX_QUEUE_FRAMES = 6 // ~120ms cushion on weak connections
+    private const val SENDER_TIMEOUT_MS = 380L
     private const val LEVEL_REPORT_MS = 35L
 
     // Voice-band DSP filter constants (16kHz sample rate)

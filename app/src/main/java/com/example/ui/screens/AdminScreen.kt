@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.CheckCircleOutline
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.People
@@ -48,6 +49,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -96,8 +101,11 @@ fun AdminScreen(
   onSaveNewAdminCode: () -> Unit,
   onReconnect: () -> Unit,
   onLogout: () -> Unit,
+  onSaveServerUrls: (primary: String, fallback: String) -> Unit = { _, _ -> },
 ) {
   BackHandler { onLogout() }
+  var primaryServerDraft by remember(uiState.serverUrl) { mutableStateOf(uiState.serverUrl) }
+  var fallbackServerDraft by remember(uiState.fallbackServerUrl) { mutableStateOf(uiState.fallbackServerUrl) }
 
   Box(modifier = Modifier.fillMaxSize()) {
     TacticalBackdrop(accentTint = ReceiveCyan.copy(alpha = 0.45f))
@@ -609,6 +617,149 @@ fun AdminScreen(
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                   )
                 }
+              }
+            }
+          }
+
+          Spacer(modifier = Modifier.height(16.dp))
+
+          // Discreet domestic/backup server URL configuration (Admin only)
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            color = CarbonSurface.copy(alpha = 0.95f),
+            border = BorderStroke(1.dp, SignalGreen.copy(alpha = 0.3f)),
+          ) {
+            Column(
+              modifier = Modifier.padding(20.dp),
+              verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Dns,
+                  contentDescription = null,
+                  tint = SignalGreen,
+                  modifier = Modifier.size(18.dp),
+                )
+                Text(
+                  text = stringResource(R.string.admin_server_section_title),
+                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                  color = TextPrimary,
+                )
+              }
+
+              Text(
+                text = stringResource(R.string.admin_server_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary,
+              )
+
+              CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                OutlinedTextField(
+                  value = primaryServerDraft,
+                  onValueChange = { primaryServerDraft = it },
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("admin_primary_server_input"),
+                  singleLine = true,
+                  label = { Text(stringResource(R.string.admin_primary_server_label), style = MaterialTheme.typography.labelMedium) },
+                  textStyle = TextStyle(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 13.sp,
+                    color = TextPrimary,
+                  ),
+                  shape = RoundedCornerShape(14.dp),
+                  colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = SignalGreen,
+                    unfocusedBorderColor = BevelStrong,
+                    focusedContainerColor = CarbonElevated,
+                    unfocusedContainerColor = CarbonElevated,
+                    focusedLabelColor = SignalGreen,
+                    unfocusedLabelColor = TextSecondary,
+                    cursorColor = SignalGreen,
+                  ),
+                )
+              }
+
+              CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                OutlinedTextField(
+                  value = fallbackServerDraft,
+                  onValueChange = { fallbackServerDraft = it },
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("admin_fallback_server_input"),
+                  singleLine = true,
+                  label = { Text(stringResource(R.string.admin_fallback_server_label), style = MaterialTheme.typography.labelMedium) },
+                  placeholder = {
+                    Text(
+                      text = stringResource(R.string.admin_fallback_server_placeholder),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = TextMuted,
+                    )
+                  },
+                  textStyle = TextStyle(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 13.sp,
+                    color = TextPrimary,
+                  ),
+                  shape = RoundedCornerShape(14.dp),
+                  colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = SignalGreen,
+                    unfocusedBorderColor = BevelStrong,
+                    focusedContainerColor = CarbonElevated,
+                    unfocusedContainerColor = CarbonElevated,
+                    focusedLabelColor = SignalGreen,
+                    unfocusedLabelColor = TextSecondary,
+                    cursorColor = SignalGreen,
+                  ),
+                )
+              }
+
+              AnimatedVisibility(
+                visible = uiState.adminServerMessage != null,
+                enter = fadeIn(),
+                exit = fadeOut(),
+              ) {
+                val isErr = uiState.adminServerMessageIsError
+                Surface(
+                  modifier = Modifier.fillMaxWidth(),
+                  shape = RoundedCornerShape(12.dp),
+                  color = if (isErr) AlertRedDeep.copy(alpha = 0.8f) else SignalGreenDim.copy(alpha = 0.75f),
+                  border = BorderStroke(
+                    1.dp,
+                    if (isErr) AlertRed.copy(alpha = 0.5f) else SignalGreen.copy(alpha = 0.55f),
+                  ),
+                ) {
+                  Text(
+                    text = uiState.adminServerMessage.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextPrimary,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                  )
+                }
+              }
+
+              Button(
+                onClick = { onSaveServerUrls(primaryServerDraft, fallbackServerDraft) },
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(50.dp)
+                  .testTag("admin_save_server_button"),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                  containerColor = SignalGreen,
+                  contentColor = CarbonBg,
+                ),
+              ) {
+                Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                  text = stringResource(R.string.admin_server_save),
+                  style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                )
               }
             }
           }

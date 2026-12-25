@@ -49,14 +49,16 @@ const MAX_PAYLOAD_BYTES = 16384; // Comfortable for 20-120ms PCM16 16kHz frames
 const MAX_AUDIO_CHUNK_BYTES = 8192;
 const MAX_USER_BUFFERED_BYTES = 24576; // Tight buffer drops stale audio immediately for low latency
 const AUTH_TIMEOUT_MS = 15000;
-const HEARTBEAT_INTERVAL_MS = 8000; // Fast dead-connection cleanup for accurate online count
+const HEARTBEAT_INTERVAL_MS = 5000; // Fast 5s heartbeat for accurate live online count
+const HEARTBEAT_STALE_MS = 14000; // Mark dead mobile sockets offline quickly
 const TX_TIMEOUT_MS = 650; // Hold floor cleanly across minor mobile jitter before auto-release
-const RECONNECT_GRACE_MS = 45_000; // Show 'reconnecting' briefly after unexpected drop
-const OFFLINE_RETENTION_MS = 5 * 60_000; // Keep recently disconnected entries briefly
-const MAX_MEMBERS_LIST = 40;
+const RECONNECT_GRACE_MS = 20_000; // Brief grace period before marking dropped user offline
+const OFFLINE_RETENTION_MS = 10 * 60_000; // Keep disconnected user numbers visible for 10m
+const MAX_MEMBERS_LIST = 60;
 const MAX_FAILED_ATTEMPTS = 20;
 const FAILED_WINDOW_MS = 60_000;
 const CODE_REGEX = /^\d{4,12}$/;
+const START_USER_NUMBER = 100;
 
 // Close codes
 const CLOSE_AUTH_TIMEOUT = 4001;
@@ -361,15 +363,114 @@ pruneTimer.unref();
 // Room State (deduplicated by deviceId for 100% accurate online count)
 // ---------------------------------------------------------------------------
 let nextClientId = 1;
-let nextUserNumber = 1;
+let nextUserNumber = START_USER_NUMBER;
 const userClients = new Set(); // Only authenticated live 'user' sockets
 const userByDevice = new Map(); // deviceId -> ws
 const memberRecords = new Map(); // memberKey -> { key, id, number, label, status, lastChangedMs }
 const allClients = new Set(); // Users + Admins
 const activeSpeakers = new Map(); // clientId -> lastAudioTimestampMs
-let floorSpeakerId = null; // Single-speaker half-duplex floor lock
+const activeCalls = new Map(); // clientId -> { peerId, peerLabel, state: 'ringing_out'|'ringing_in'|'active', startedAt }
+let floorSpeakerId = null; // Single-speaker half-duplex floor lock (public channel only)
 let floorSpeakerLabel = null;
 const busyNotifyCooldown = new Map(); // clientId -> lastTxBusySentMs
+
+function findUserSocketById(clientId) {
+  for (const client of userClients) {
+    if (client.clientId === clientId && client.readyState === WebSocket.OPEN) {
+      return client;
+    }
+  }
+  return null;
+}
+
+function getMemberRecordByClientId(clientId) {
+  if (!clientId) return null;
+  for (const rec of memberRecords.values()) {
+    if (rec.id === clientId) return rec;
+  }
+  return null;
+}
+
+function getMemberRecordByNumber(number) {
+  const num = Number(number);
+  if (!Number.isInteger(num) || num <= 0) return null;
+  for (const rec of memberRecords.values()) {
+    if (rec.number === num) return rec;
+  }
+  return null;
+}
+
+function broadcastMemberEvent(eventType, rec, customMessage = null) {
+  if (!rec) return;
+  const message =
+    customMessage ||
+    (eventType === 'online'
+      ? `${rec.label} آنلاین شد`
+      : eventType === 'reconnecting'
+        ? `ارتباط ${rec.label} قطع شد`
+        : `${rec.label} خارج شد`);
+  const payload = JSON.stringify({
+    type: 'member_event',
+    event: eventType,
+    memberId: rec.id,
+    number: rec.number,
+    label: rec.label,
+    message,
+    ts: Date.now(),
+  });
+  for (const client of allClients) {
+    if (client.readyState === WebSocket.OPEN && client.authenticated) {
+      if (client.clientId === rec.id && eventType === 'online') continue;
+      client.send(payload, { binary: false });
+    }
+  }
+}
+
+function endDirectCallFor(clientId, reason = 'ended') {
+  const entry = activeCalls.get(clientId);
+  if (!entry) return false;
+  activeCalls.delete(clientId);
+
+  const peerId = entry.peerId;
+  const peerEntry = activeCalls.get(peerId);
+  if (peerEntry && peerEntry.peerId === clientId) {
+    activeCalls.delete(peerId);
+  }
+
+  const selfRec = getMemberRecordByClientId(clientId);
+  const peerRec = getMemberRecordByClientId(peerId);
+  if (selfRec && selfRec.status === 'in_call') {
+    selfRec.status = findUserSocketById(clientId) ? 'online' : 'offline';
+    selfRec.lastChangedMs = Date.now();
+  }
+  if (peerRec && peerRec.status === 'in_call') {
+    peerRec.status = findUserSocketById(peerId) ? 'online' : 'offline';
+    peerRec.lastChangedMs = Date.now();
+  }
+
+  const selfWs = findUserSocketById(clientId);
+  const peerWs = findUserSocketById(peerId);
+  const selfLabel = selfRec ? selfRec.label : null;
+  const peerLabel = peerRec ? peerRec.label : entry.peerLabel;
+
+  if (selfWs) {
+    sendJson(selfWs, {
+      type: 'direct_call_ended',
+      peerId,
+      peerLabel,
+      reason,
+    });
+  }
+  if (peerWs) {
+    sendJson(peerWs, {
+      type: 'direct_call_ended',
+      peerId: clientId,
+      peerLabel: selfLabel,
+      reason,
+    });
+  }
+  return true;
+}
 
 function getMemberLabelByClientId(clientId) {
   if (!clientId) return null;
@@ -431,21 +532,27 @@ function upsertMemberOnline(ws) {
   const key = getMemberKey(ws.deviceId, ws.clientId);
   ws.memberKey = key;
   const existing = memberRecords.get(key);
+  let rec;
+  let wasOnline = false;
   if (existing) {
+    wasOnline = existing.status === 'online' || existing.status === 'talking' || existing.status === 'in_call';
     existing.id = ws.clientId;
     existing.status = 'online';
     existing.lastChangedMs = Date.now();
+    rec = existing;
   } else {
     const number = nextUserNumber++;
-    memberRecords.set(key, {
+    rec = {
       key,
       id: ws.clientId,
       number,
       label: `کاربر ${number}`,
       status: 'online',
       lastChangedMs: Date.now(),
-    });
+    };
+    memberRecords.set(key, rec);
   }
+  return { rec, announce: !wasOnline };
 }
 
 function setMemberStatusByKey(key, status) {
@@ -488,7 +595,7 @@ function pruneMemberRecords() {
 
 function buildMembersList() {
   pruneMemberRecords();
-  const statusRank = { talking: 0, online: 1, reconnecting: 2, offline: 3 };
+  const statusRank = { talking: 0, in_call: 0, online: 1, reconnecting: 2, offline: 3 };
   return Array.from(memberRecords.values())
     .sort((a, b) => {
       const ra = statusRank[a.status] ?? 4;
@@ -497,11 +604,22 @@ function buildMembersList() {
       return a.number - b.number;
     })
     .slice(0, MAX_MEMBERS_LIST)
-    .map((rec) => ({
-      id: rec.id,
-      label: rec.label,
-      status: activeSpeakers.has(rec.id) && rec.status === 'online' ? 'talking' : rec.status,
-    }));
+    .map((rec) => {
+      const inCall = activeCalls.has(rec.id);
+      const status =
+        inCall && rec.status !== 'offline' && rec.status !== 'reconnecting'
+          ? 'in_call'
+          : activeSpeakers.has(rec.id) && rec.status === 'online'
+            ? 'talking'
+            : rec.status;
+      return {
+        id: rec.id,
+        number: rec.number,
+        label: rec.label,
+        status,
+        inCall,
+      };
+    });
 }
 
 function pruneClosedClients() {
@@ -580,13 +698,17 @@ function removeAuthenticatedClient(ws, reason = 'unexpected') {
       userByDevice.delete(ws.deviceId);
     }
     busyNotifyCooldown.delete(ws.clientId);
+    endDirectCallFor(ws.clientId, 'disconnected');
     if (activeSpeakers.delete(ws.clientId) | releaseFloor(ws.clientId)) {
       broadcastTxEvent('tx_stop', ws.clientId);
     }
+    const rec = ws.memberKey ? memberRecords.get(ws.memberKey) : null;
     if (reason === 'logout') {
       setMemberStatusByKey(ws.memberKey, 'offline');
+      if (rec) broadcastMemberEvent('offline', rec, `${rec.label} از شبکه خارج شد`);
     } else if (reason === 'unexpected') {
       setMemberStatusByKey(ws.memberKey, 'reconnecting');
+      if (rec) broadcastMemberEvent('reconnecting', rec, `ارتباط ${rec.label} قطع شد`);
     }
     if (reason !== 'replaced') {
       broadcastRoomState();
@@ -629,9 +751,10 @@ function kickAllUsersForCodeChange() {
 
   floorSpeakerId = null;
   floorSpeakerLabel = null;
+  activeCalls.clear();
   busyNotifyCooldown.clear();
   memberRecords.clear();
-  nextUserNumber = 1;
+  nextUserNumber = START_USER_NUMBER;
   broadcastRoomState();
   return targets.length;
 }
@@ -675,6 +798,24 @@ function broadcastAudioFrame(sender, pcmBuffer) {
   }
 
   const now = Date.now();
+  // Direct 1-to-1 private call audio routing (completely isolated from main public channel)
+  const call = activeCalls.get(sender.clientId);
+  if (call && call.state === 'active') {
+    const peerWs = findUserSocketById(call.peerId);
+    if (!peerWs) {
+      endDirectCallFor(sender.clientId, 'disconnected');
+      broadcastRoomState();
+      return;
+    }
+    const packet = Buffer.allocUnsafe(4 + pcmBuffer.length);
+    packet.writeUInt32BE(sender.clientId, 0);
+    pcmBuffer.copy(packet, 4);
+    if (peerWs.readyState === WebSocket.OPEN && peerWs.bufferedAmount <= MAX_USER_BUFFERED_BYTES) {
+      peerWs.send(packet, { binary: true });
+    }
+    return;
+  }
+
   const holder = getValidFloorHolder();
   if (holder && holder.id !== sender.clientId) {
     // Half-duplex lock: reject concurrent speaker so the channel never collides
@@ -696,6 +837,9 @@ function broadcastAudioFrame(sender, pcmBuffer) {
   for (const client of userClients) {
     if (client === sender) continue;
     if (client.readyState !== WebSocket.OPEN) continue;
+    // Skip peers currently in a private direct call so channels stay cleanly separated
+    const peerCall = activeCalls.get(client.clientId);
+    if (peerCall && peerCall.state === 'active') continue;
     if (client.bufferedAmount > MAX_USER_BUFFERED_BYTES) continue;
     client.send(packet, { binary: true });
   }
@@ -749,6 +893,7 @@ wss.on('connection', (ws, req) => {
   }
   const ip = getClientIp(req);
   ws.isAlive = true;
+  ws.lastSeenMs = Date.now();
   ws.authenticated = false;
   ws.role = null;
   ws.clientId = 0;
@@ -772,10 +917,12 @@ wss.on('connection', (ws, req) => {
 
   ws.on('pong', () => {
     ws.isAlive = true;
+    ws.lastSeenMs = Date.now();
   });
 
   ws.on('message', (data, isBinary) => {
     ws.isAlive = true;
+    ws.lastSeenMs = Date.now();
 
     if (isBinary) {
       if (!ws.authenticated || ws.role !== 'user') {
@@ -864,7 +1011,7 @@ wss.on('connection', (ws, req) => {
         if (deviceId) {
           userByDevice.set(deviceId, ws);
         }
-        upsertMemberOnline(ws);
+        const { rec, announce } = upsertMemberOnline(ws);
         pruneClosedClients();
 
         const holder = getValidFloorHolder();
@@ -872,13 +1019,18 @@ wss.on('connection', (ws, req) => {
           type: 'auth_ok',
           role: 'user',
           clientId: ws.clientId,
+          selfNumber: rec.number,
+          selfLabel: rec.label,
           onlineCount: userClients.size,
           floorSpeakerId: holder ? holder.id : null,
           floorSpeakerLabel: holder ? holder.label : null,
           members: buildMembersList(),
         });
+        if (announce) {
+          broadcastMemberEvent('online', rec, `${rec.label} آنلاین شد`);
+        }
         broadcastRoomState();
-        console.log(`[auth] User connected (id=${ws.clientId}, label=${memberRecords.get(ws.memberKey)?.label}, online=${userClients.size})`);
+        console.log(`[auth] User connected (id=${ws.clientId}, label=${rec.label}, online=${userClients.size})`);
         return;
       }
 
@@ -910,6 +1062,19 @@ wss.on('connection', (ws, req) => {
     }
 
     if (msg.type === 'tx_start' && ws.role === 'user') {
+      const call = activeCalls.get(ws.clientId);
+      if (call && call.state === 'active') {
+        const peerWs = findUserSocketById(call.peerId);
+        if (peerWs) {
+          sendJson(peerWs, {
+            type: 'tx_start',
+            senderId: ws.clientId,
+            speakerLabel: getMemberLabelByClientId(ws.clientId) || undefined,
+            isDirectCall: true,
+          });
+        }
+        return;
+      }
       const holder = getValidFloorHolder();
       if (holder && holder.id !== ws.clientId) {
         sendTxBusy(ws, holder);
@@ -925,11 +1090,134 @@ wss.on('connection', (ws, req) => {
     }
 
     if (msg.type === 'tx_stop' && ws.role === 'user') {
+      const call = activeCalls.get(ws.clientId);
+      if (call && call.state === 'active') {
+        const peerWs = findUserSocketById(call.peerId);
+        if (peerWs) {
+          sendJson(peerWs, {
+            type: 'tx_stop',
+            senderId: ws.clientId,
+            isDirectCall: true,
+          });
+        }
+        return;
+      }
       activeSpeakers.delete(ws.clientId);
       releaseFloor(ws.clientId);
       setMemberStatusByKey(ws.memberKey, 'online');
       broadcastTxEvent('tx_stop', ws.clientId);
       broadcastRoomState();
+      return;
+    }
+
+    if (msg.type === 'direct_call_request' && ws.role === 'user') {
+      const requestedNumber = Number(msg.targetNumber);
+      let targetRec = null;
+      let targetId = Number(msg.targetId);
+
+      if (Number.isInteger(requestedNumber) && requestedNumber > 0) {
+        targetRec = getMemberRecordByNumber(requestedNumber);
+        if (targetRec) {
+          targetId = targetRec.id;
+        } else {
+          sendJson(ws, {
+            type: 'direct_call_error',
+            message: `کاربر ${requestedNumber} در حال حاضر آنلاین نیست`,
+          });
+          return;
+        }
+      } else if (Number.isInteger(targetId) && targetId > 0) {
+        targetRec = getMemberRecordByClientId(targetId);
+      }
+
+      if (!Number.isInteger(targetId) || targetId <= 0) {
+        sendJson(ws, { type: 'direct_call_error', message: 'شماره کاربر مقصد نامعتبر است' });
+        return;
+      }
+      if (targetId === ws.clientId) {
+        sendJson(ws, { type: 'direct_call_error', message: 'نمی‌توانید با شماره خودتان تماس بگیرید' });
+        return;
+      }
+      const targetWs = findUserSocketById(targetId);
+      if (!targetWs) {
+        const offlineLabel = targetRec ? targetRec.label : (requestedNumber > 0 ? `کاربر ${requestedNumber}` : 'این کاربر');
+        sendJson(ws, { type: 'direct_call_error', message: `${offlineLabel} در حال حاضر آنلاین نیست` });
+        return;
+      }
+      if (activeCalls.has(ws.clientId) || activeCalls.has(targetId)) {
+        const busyLabel = targetRec ? targetRec.label : 'کاربر مقصد';
+        sendJson(ws, { type: 'direct_call_error', message: `خط ${busyLabel} مشغول تماس است` });
+        return;
+      }
+      const callerRec = getMemberRecordByClientId(ws.clientId);
+      const callerLabel = callerRec ? callerRec.label : `کاربر ${ws.clientId}`;
+      const targetLabel = targetRec ? targetRec.label : `کاربر ${requestedNumber || targetId}`;
+      const now = Date.now();
+      activeCalls.set(ws.clientId, { peerId: targetId, peerLabel: targetLabel, state: 'ringing_out', startedAt: now });
+      activeCalls.set(targetId, { peerId: ws.clientId, peerLabel: callerLabel, state: 'ringing_in', startedAt: now });
+      sendJson(ws, {
+        type: 'direct_call_ringing',
+        peerId: targetId,
+        peerLabel: targetLabel,
+        peerNumber: targetRec ? targetRec.number : null,
+      });
+      sendJson(targetWs, {
+        type: 'direct_call_incoming',
+        peerId: ws.clientId,
+        peerLabel: callerLabel,
+        peerNumber: callerRec ? callerRec.number : null,
+      });
+      broadcastRoomState();
+      return;
+    }
+
+    if (msg.type === 'direct_call_accept' && ws.role === 'user') {
+      const call = activeCalls.get(ws.clientId);
+      if (!call || call.state !== 'ringing_in') {
+        return;
+      }
+      const peerId = call.peerId;
+      const peerWs = findUserSocketById(peerId);
+      const peerCall = activeCalls.get(peerId);
+      if (!peerWs || !peerCall || peerCall.peerId !== ws.clientId) {
+        endDirectCallFor(ws.clientId, 'disconnected');
+        broadcastRoomState();
+        return;
+      }
+      const now = Date.now();
+      call.state = 'active';
+      call.startedAt = now;
+      peerCall.state = 'active';
+      peerCall.startedAt = now;
+      // Release any held public floor so neither leaks audio
+      if (activeSpeakers.delete(ws.clientId) | releaseFloor(ws.clientId)) {
+        broadcastTxEvent('tx_stop', ws.clientId);
+      }
+      if (activeSpeakers.delete(peerId) | releaseFloor(peerId)) {
+        broadcastTxEvent('tx_stop', peerId);
+      }
+      setMemberStatusByKey(ws.memberKey, 'in_call');
+      setMemberStatusByKey(peerWs.memberKey, 'in_call');
+      const selfLabel = getMemberLabelByClientId(ws.clientId);
+      sendJson(ws, {
+        type: 'direct_call_connected',
+        peerId,
+        peerLabel: peerCall.peerLabel || getMemberLabelByClientId(peerId),
+      });
+      sendJson(peerWs, {
+        type: 'direct_call_connected',
+        peerId: ws.clientId,
+        peerLabel: selfLabel,
+      });
+      broadcastRoomState();
+      return;
+    }
+
+    if ((msg.type === 'direct_call_reject' || msg.type === 'direct_call_end') && ws.role === 'user') {
+      const reason = msg.type === 'direct_call_reject' ? 'rejected' : 'ended';
+      if (endDirectCallFor(ws.clientId, reason)) {
+        broadcastRoomState();
+      }
       return;
     }
 
@@ -1078,7 +1366,8 @@ const heartbeatTimer = setInterval(() => {
   let stateChanged = false;
 
   for (const ws of Array.from(wss.clients)) {
-    if (!ws.isAlive) {
+    const stale = now - (ws.lastSeenMs || 0) > HEARTBEAT_STALE_MS;
+    if (!ws.isAlive && stale) {
       removeAuthenticatedClient(ws);
       try {
         ws.terminate();
@@ -1088,12 +1377,14 @@ const heartbeatTimer = setInterval(() => {
       stateChanged = true;
       continue;
     }
-    ws.isAlive = false;
-    try {
-      ws.ping();
-    } catch {
-      removeAuthenticatedClient(ws);
-      stateChanged = true;
+    if (now - (ws.lastSeenMs || 0) > HEARTBEAT_INTERVAL_MS) {
+      ws.isAlive = false;
+      try {
+        ws.ping();
+      } catch {
+        removeAuthenticatedClient(ws);
+        stateChanged = true;
+      }
     }
   }
 

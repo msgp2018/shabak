@@ -13,6 +13,8 @@ import com.example.network.MemberStatus
 import com.example.network.RadioSocketClient
 import com.example.network.RadioSocketEvent
 import com.example.network.UserRole
+import com.example.service.RadioKeepAliveService
+import com.example.service.RadioNotifier
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,7 +35,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
   private val _uiState = MutableStateFlow(
     RadioUiState(
       serverUrl = serverPrefs.getServerUrl(),
+      fallbackServerUrl = serverPrefs.getFallbackServerUrl(),
       isAlarmMuted = serverPrefs.isAlarmMuted(),
+      isBackgroundEnabled = serverPrefs.isBackgroundEnabled(),
       biometricLoginAvailable = biometricStore.isBiometricAvailable() && biometricStore.hasSavedCode(),
     )
   )
@@ -44,12 +48,14 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
   private var lastLoginUsedBiometric: Boolean = false
   private var txTimerJob: Job? = null
   private var busyBannerJob: Job? = null
+  private var eventBannerJob: Job? = null
   private var authTimeoutJob: Job? = null
   private var authRetryCount: Int = 0
   private var pendingRetryJob: Job? = null
   private var autoReconnectJob: Job? = null
   private var reconnectAttemptCount: Int = 0
   private var isAppInForeground: Boolean = true
+  private var useFallbackUrlNext: Boolean = false
 
   private val activeRemoteIds = mutableSetOf<Int>()
 
@@ -279,11 +285,13 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
     if (state.isTransmitting) return
 
-    // Half-duplex busy lock: refuse transmission when another user holds the channel
-    val otherSpeakerActive =
+    val inDirectCall = state.directCallState is DirectCallState.Active
+    // Half-duplex busy lock applies on the public channel; direct 1-to-1 calls are private & unobstructed
+    val otherSpeakerActive = !inDirectCall && (
       (state.activeSpeakerId != null && state.activeSpeakerId != state.selfClientId) ||
         state.activeRxSpeakers > 0 ||
         state.serverTalkingCount > 0
+      )
     if (otherSpeakerActive) {
       showChannelBusy(
         message = if (!state.activeSpeakerLabel.isNullOrBlank()) {
@@ -331,10 +339,19 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     tonePlayer.playChannelBusy()
     tonePlayer.vibrateBusy()
     busyBannerJob?.cancel()
-    _uiState.update { it.copy(channelBusyBanner = message) }
+    _uiState.update { it.copy(channelBusyBanner = message, isBusyAlertActive = true) }
     busyBannerJob = viewModelScope.launch {
       delay(2_400L)
-      _uiState.update { it.copy(channelBusyBanner = null) }
+      _uiState.update { it.copy(channelBusyBanner = null, isBusyAlertActive = false) }
+    }
+  }
+
+  private fun showPresenceBanner(message: String, isAlert: Boolean) {
+    eventBannerJob?.cancel()
+    _uiState.update { it.copy(recentEventBanner = message, recentEventIsAlert = isAlert) }
+    eventBannerJob = viewModelScope.launch {
+      delay(3_600L)
+      _uiState.update { it.copy(recentEventBanner = null) }
     }
   }
 
@@ -379,6 +396,147 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     if (!newMuted) {
       tonePlayer.playConfirm()
     }
+  }
+
+  fun toggleBackgroundMode(enabled: Boolean) {
+    serverPrefs.setBackgroundEnabled(enabled)
+    _uiState.update { it.copy(isBackgroundEnabled = enabled) }
+    val state = _uiState.value
+    if (enabled && state.screen == AppScreen.Radio && state.connectionStatus == ConnectionStatus.CONNECTED) {
+      RadioKeepAliveService.startOrUpdate(
+        appContext,
+        appContext.getString(R.string.notif_service_online, state.onlineCount),
+      )
+    } else if (!enabled) {
+      RadioKeepAliveService.stop(appContext)
+    }
+    showPresenceBanner(
+      appContext.getString(if (enabled) R.string.bg_mode_enabled_toast else R.string.bg_mode_disabled_toast),
+      isAlert = false,
+    )
+  }
+
+  fun startDirectCall(targetId: Int, targetLabel: String, targetNumber: Int = 0) {
+    val state = _uiState.value
+    if (state.connectionStatus != ConnectionStatus.CONNECTED) {
+      showPresenceBanner(appContext.getString(R.string.ptt_offline), isAlert = true)
+      return
+    }
+    if (targetId <= 0 && targetNumber <= 0) {
+      return
+    }
+    if (targetId > 0 && targetId == state.selfClientId) {
+      showPresenceBanner(appContext.getString(R.string.dialer_self_error), isAlert = true)
+      return
+    }
+    if (targetNumber > 0 && targetNumber == state.selfNumber) {
+      showPresenceBanner(appContext.getString(R.string.dialer_self_error), isAlert = true)
+      return
+    }
+    if (state.directCallState !is DirectCallState.Idle) {
+      showPresenceBanner(appContext.getString(R.string.direct_call_busy_error), isAlert = true)
+      return
+    }
+    stopTransmitting(playTone = false)
+    val sent = socketClient.sendDirectCallRequest(targetId = targetId, targetNumber = targetNumber)
+    if (sent) {
+      val displayLabel = targetLabel.ifBlank { if (targetNumber > 0) "کاربر $targetNumber" else "کاربر" }
+      _uiState.update { it.copy(directCallState = DirectCallState.RingingOut(targetId, displayLabel)) }
+      tonePlayer.playConfirm()
+    }
+  }
+
+  fun startDirectCallByNumber(number: Int) {
+    val state = _uiState.value
+    if (number <= 0) {
+      showPresenceBanner(appContext.getString(R.string.dialer_invalid_number), isAlert = true)
+      return
+    }
+    if (state.connectionStatus != ConnectionStatus.CONNECTED) {
+      showPresenceBanner(appContext.getString(R.string.ptt_offline), isAlert = true)
+      return
+    }
+    if (state.selfNumber > 0 && number == state.selfNumber) {
+      showPresenceBanner(appContext.getString(R.string.dialer_self_error), isAlert = true)
+      return
+    }
+    if (state.directCallState !is DirectCallState.Idle) {
+      showPresenceBanner(appContext.getString(R.string.direct_call_busy_error), isAlert = true)
+      return
+    }
+    val member = state.members.firstOrNull { it.number == number }
+    if (member != null && member.id == state.selfClientId) {
+      showPresenceBanner(appContext.getString(R.string.dialer_self_error), isAlert = true)
+      return
+    }
+    if (member != null && member.status == com.example.network.MemberStatus.OFFLINE) {
+      showPresenceBanner(appContext.getString(R.string.dialer_user_offline_msg, number), isAlert = true)
+      return
+    }
+    if (member != null && member.inCall) {
+      showPresenceBanner(appContext.getString(R.string.dialer_user_busy_msg, number), isAlert = true)
+      return
+    }
+    startDirectCall(
+      targetId = member?.id ?: 0,
+      targetLabel = member?.label ?: "کاربر $number",
+      targetNumber = number,
+    )
+  }
+
+  fun acceptDirectCall() {
+    if (_uiState.value.directCallState !is DirectCallState.RingingIn) return
+    stopTransmitting(playTone = false)
+    RadioNotifier.cancelIncomingCall(appContext)
+    socketClient.sendDirectCallAccept()
+  }
+
+  fun rejectDirectCall() {
+    RadioNotifier.cancelIncomingCall(appContext)
+    socketClient.sendDirectCallReject()
+    _uiState.update { it.copy(directCallState = DirectCallState.Idle) }
+  }
+
+  fun endDirectCall() {
+    stopTransmitting(playTone = false)
+    RadioNotifier.cancelIncomingCall(appContext)
+    socketClient.sendDirectCallEnd()
+    _uiState.update { it.copy(directCallState = DirectCallState.Idle) }
+  }
+
+  fun saveServerUrls(primaryRaw: String, fallbackRaw: String) {
+    val primary = primaryRaw.trim()
+    val fallback = fallbackRaw.trim()
+    if (!ServerPreferences.isValidWsUrl(primary)) {
+      _uiState.update {
+        it.copy(
+          adminServerMessage = appContext.getString(R.string.admin_server_invalid),
+          adminServerMessageIsError = true,
+        )
+      }
+      return
+    }
+    if (fallback.isNotEmpty() && !ServerPreferences.isValidWsUrl(fallback)) {
+      _uiState.update {
+        it.copy(
+          adminServerMessage = appContext.getString(R.string.admin_server_invalid),
+          adminServerMessageIsError = true,
+        )
+      }
+      return
+    }
+    serverPrefs.setServerUrl(primary)
+    serverPrefs.setFallbackServerUrl(fallback)
+    useFallbackUrlNext = false
+    _uiState.update {
+      it.copy(
+        serverUrl = primary,
+        fallbackServerUrl = fallback,
+        adminServerMessage = appContext.getString(R.string.admin_server_saved),
+        adminServerMessageIsError = false,
+      )
+    }
+    tonePlayer.playConfirm()
   }
 
   fun saveNewUserCode() {
@@ -478,8 +636,21 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
       return
     }
 
-    val wasConnectedOrConnecting = state.connectionStatus != ConnectionStatus.DISCONNECTED
+    // Always release microphone when leaving screen so audio is never captured unexpectedly
     stopTransmitting(playTone = false)
+
+    // Keep WebSocket & incoming audio/notifications live in background ONLY when user opted in
+    if (state.isBackgroundEnabled && state.screen == AppScreen.Radio && !sessionCode.isNullOrEmpty()) {
+      val statusText = if (state.connectionStatus == ConnectionStatus.CONNECTED) {
+        appContext.getString(R.string.notif_service_online, state.onlineCount)
+      } else {
+        appContext.getString(R.string.notif_service_standby)
+      }
+      RadioKeepAliveService.startOrUpdate(appContext, statusText)
+      return
+    }
+
+    val wasConnectedOrConnecting = state.connectionStatus != ConnectionStatus.DISCONNECTED
     authTimeoutJob?.cancel()
     pendingRetryJob?.cancel()
     autoReconnectJob?.cancel()
@@ -487,6 +658,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     activeRemoteIds.clear()
     audioEngine.stopAll()
     socketClient.disconnect(intentional = true, sendLogoutFrame = true)
+    RadioKeepAliveService.stop(appContext)
+    RadioNotifier.cancelIncomingCall(appContext)
 
     if (wasConnectedOrConnecting) {
       tonePlayer.playTxStop()
@@ -504,6 +677,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         activeRxSpeakers = 0,
         serverTalkingCount = 0,
         rxAudioLevel = 0f,
+        directCallState = DirectCallState.Idle,
       )
     }
   }
@@ -514,17 +688,22 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     pendingRetryJob?.cancel()
     autoReconnectJob?.cancel()
     busyBannerJob?.cancel()
+    eventBannerJob?.cancel()
     reconnectAttemptCount = 0
     activeRemoteIds.clear()
     audioEngine.setEncryptionKey(null)
     audioEngine.stopAll()
     socketClient.disconnect(intentional = true, sendLogoutFrame = true)
+    RadioKeepAliveService.stop(appContext)
+    RadioNotifier.cancelIncomingCall(appContext)
     sessionCode = null
 
     _uiState.update {
       RadioUiState(
         serverUrl = it.serverUrl,
+        fallbackServerUrl = it.fallbackServerUrl,
         isAlarmMuted = it.isAlarmMuted,
+        isBackgroundEnabled = it.isBackgroundEnabled,
         biometricLoginAvailable = biometricStore.isBiometricAvailable() && biometricStore.hasSavedCode(),
       )
     }
@@ -565,10 +744,21 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  private fun resolveActiveServerUrl(): String {
+    val primary = _uiState.value.serverUrl.trim()
+    val fallback = _uiState.value.fallbackServerUrl.trim()
+    return if (useFallbackUrlNext && ServerPreferences.isValidWsUrl(fallback)) {
+      fallback
+    } else {
+      primary
+    }
+  }
+
   private fun startAutoReconnect(immediate: Boolean) {
     val code = sessionCode ?: return
-    val url = _uiState.value.serverUrl.trim()
-    if (!isAppInForeground || !ServerPreferences.isValidWsUrl(url)) return
+    val stateNow = _uiState.value
+    val canRunInBackground = stateNow.isBackgroundEnabled && stateNow.screen == AppScreen.Radio
+    if ((!isAppInForeground && !canRunInBackground) || !ServerPreferences.isValidWsUrl(stateNow.serverUrl.trim())) return
 
     autoReconnectJob?.cancel()
     autoReconnectJob = viewModelScope.launch {
@@ -585,6 +775,10 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
       }
 
+      if (stateNow.fallbackServerUrl.isNotBlank() && nextAttempt >= 2) {
+        useFallbackUrlNext = !useFallbackUrlNext
+      }
+
       _uiState.update {
         it.copy(
           connectionStatus = ConnectionStatus.CONNECTING,
@@ -598,8 +792,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
       }
 
       val state = _uiState.value
+      val stillAllowed = isAppInForeground || (state.isBackgroundEnabled && state.screen == AppScreen.Radio)
       if (
-        !isAppInForeground ||
+        !stillAllowed ||
         sessionCode == null ||
         (state.screen != AppScreen.Radio && state.screen != AppScreen.Admin) ||
         state.connectionStatus == ConnectionStatus.CONNECTED
@@ -609,7 +804,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
       reconnectAttemptCount = nextAttempt
       startSessionReconnectTimeout()
-      socketClient.connectAndAuth(url, code, deviceId)
+      socketClient.connectAndAuth(resolveActiveServerUrl(), code, deviceId)
     }
   }
 
@@ -685,16 +880,26 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
           }
           lastLoginUsedBiometric = true
 
+          if (targetScreen == AppScreen.Radio && _uiState.value.isBackgroundEnabled) {
+            RadioKeepAliveService.startOrUpdate(
+              appContext,
+              appContext.getString(R.string.notif_service_online, event.onlineCount),
+            )
+          }
+
           _uiState.update {
             it.copy(
               screen = targetScreen,
               connectionStatus = ConnectionStatus.CONNECTED,
               selfClientId = event.clientId,
+              selfNumber = event.selfNumber,
+              selfLabel = event.selfLabel ?: if (event.selfNumber > 0) "کاربر ${event.selfNumber}" else "",
               onlineCount = event.onlineCount,
               serverTalkingCount = if (event.floorSpeakerId != null && event.floorSpeakerId != event.clientId) 1 else 0,
               activeSpeakerId = event.floorSpeakerId?.takeIf { id -> id != event.clientId },
               activeSpeakerLabel = event.floorSpeakerLabel?.takeIf { event.floorSpeakerId != event.clientId },
               channelBusyBanner = null,
+              isBusyAlertActive = false,
               members = event.members,
               isAutoReconnecting = false,
               reconnectAttempt = 0,
@@ -764,6 +969,12 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         is RadioSocketEvent.RoomStateUpdated -> {
+          if (_uiState.value.isBackgroundEnabled && _uiState.value.screen == AppScreen.Radio && !isAppInForeground) {
+            RadioKeepAliveService.startOrUpdate(
+              appContext,
+              appContext.getString(R.string.notif_service_online, event.onlineCount),
+            )
+          }
           _uiState.update {
             val otherSpeakerId = event.floorSpeakerId?.takeIf { id -> id != it.selfClientId }
             val otherSpeakerLabel = if (otherSpeakerId != null) {
@@ -779,6 +990,76 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
               members = event.members,
             )
           }
+        }
+
+        is RadioSocketEvent.MemberPresenceEvent -> {
+          val isDisconnect = event.eventType != "online"
+          showPresenceBanner(event.message, isAlert = isDisconnect)
+          val title = appContext.getString(
+            if (isDisconnect) R.string.notif_member_offline_title else R.string.notif_member_online_title
+          )
+          RadioNotifier.notifyPresenceEvent(
+            context = appContext,
+            memberNumber = event.number.takeIf { it > 0 },
+            title = title,
+            body = event.message,
+            isMuted = _uiState.value.isAlarmMuted,
+          )
+        }
+
+        is RadioSocketEvent.DirectCallIncoming -> {
+          tonePlayer.playRxStart()
+          tonePlayer.vibrateRxStart()
+          _uiState.update {
+            it.copy(directCallState = DirectCallState.RingingIn(event.peerId, event.peerLabel))
+          }
+          RadioNotifier.notifyIncomingCall(
+            context = appContext,
+            callerLabel = event.peerLabel,
+            isMuted = _uiState.value.isAlarmMuted,
+          )
+        }
+
+        is RadioSocketEvent.DirectCallRinging -> {
+          _uiState.update {
+            it.copy(directCallState = DirectCallState.RingingOut(event.peerId, event.peerLabel))
+          }
+        }
+
+        is RadioSocketEvent.DirectCallConnected -> {
+          RadioNotifier.cancelIncomingCall(appContext)
+          tonePlayer.playConfirm()
+          tonePlayer.vibrateTxStart()
+          _uiState.update {
+            it.copy(
+              directCallState = DirectCallState.Active(event.peerId, event.peerLabel),
+              channelBusyBanner = null,
+              isBusyAlertActive = false,
+            )
+          }
+          showPresenceBanner(
+            appContext.getString(R.string.direct_call_connected_banner, event.peerLabel),
+            isAlert = false,
+          )
+        }
+
+        is RadioSocketEvent.DirectCallEnded -> {
+          RadioNotifier.cancelIncomingCall(appContext)
+          stopTransmitting(playTone = false)
+          tonePlayer.playTxStop()
+          _uiState.update { it.copy(directCallState = DirectCallState.Idle) }
+          val msg = when (event.reason) {
+            "rejected" -> appContext.getString(R.string.direct_call_rejected_msg)
+            "disconnected" -> appContext.getString(R.string.direct_call_disconnected_msg)
+            else -> appContext.getString(R.string.direct_call_ended_msg)
+          }
+          showPresenceBanner(msg, isAlert = event.reason != "ended")
+        }
+
+        is RadioSocketEvent.DirectCallError -> {
+          _uiState.update { it.copy(directCallState = DirectCallState.Idle) }
+          tonePlayer.playDisconnectError()
+          showPresenceBanner(event.message, isAlert = true)
         }
 
         is RadioSocketEvent.SenderStarted -> {
@@ -861,6 +1142,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         is RadioSocketEvent.ConnectionQualityUpdated -> {
+          audioEngine.setHighLatencyMode(event.rttMs > 320)
           _uiState.update {
             if (it.connectionStatus == ConnectionStatus.CONNECTED) {
               it.copy(
@@ -941,7 +1223,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
               )
             }
           } else {
-            val shouldKeepRetrying = event.unexpected && isAppInForeground && !sessionCode.isNullOrEmpty()
+            val canRetryInBackground = current.isBackgroundEnabled && current.screen == AppScreen.Radio
+            val shouldKeepRetrying = event.unexpected && (isAppInForeground || canRetryInBackground) && !sessionCode.isNullOrEmpty()
             // Sound the disconnect alert once on the initial drop, not on every retry attempt
             if (event.unexpected && !current.isAutoReconnecting) {
               tonePlayer.playDisconnectError()
@@ -960,8 +1243,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                 activeRxSpeakers = 0,
                 serverTalkingCount = 0,
                 rxAudioLevel = 0f,
+                directCallState = DirectCallState.Idle,
                 members = it.members.map { m ->
-                  if (m.status == MemberStatus.ONLINE || m.status == MemberStatus.TALKING) {
+                  if (m.status == MemberStatus.ONLINE || m.status == MemberStatus.TALKING || m.status == MemberStatus.IN_CALL) {
                     m.copy(status = MemberStatus.RECONNECTING)
                   } else {
                     m
@@ -986,10 +1270,13 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     pendingRetryJob?.cancel()
     autoReconnectJob?.cancel()
     busyBannerJob?.cancel()
+    eventBannerJob?.cancel()
     txTimerJob?.cancel()
     audioEngine.setEncryptionKey(null)
     audioEngine.stopAll()
     socketClient.shutdown()
+    RadioKeepAliveService.stop(appContext)
+    RadioNotifier.cancelIncomingCall(appContext)
     tonePlayer.release()
     super.onCleared()
   }

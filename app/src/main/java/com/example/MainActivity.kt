@@ -1,9 +1,13 @@
 package com.example
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -40,6 +44,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.BiometricAuthStore
+import com.example.service.RadioNotifier
 import com.example.ui.AppScreen
 import com.example.ui.RadioViewModel
 import com.example.ui.screens.AdminScreen
@@ -80,6 +85,9 @@ class MainActivity : FragmentActivity() {
               ) == PackageManager.PERMISSION_GRANTED
             )
           }
+          var hasNotificationPermission by remember {
+            mutableStateOf(RadioNotifier.hasNotificationPermission(context))
+          }
           var micPermissionFlowActive by remember { mutableStateOf(false) }
 
           val micPermissionLauncher = rememberLauncherForActivityResult(
@@ -91,6 +99,13 @@ class MainActivity : FragmentActivity() {
             viewModel.onMicPermissionMissing(!granted)
           }
 
+          val notificationPermissionLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.RequestPermission(),
+          ) { granted ->
+            isRequestingMicPermission = false
+            hasNotificationPermission = granted
+          }
+
           fun requestMicPermissionSafely() {
             if (!micPermissionFlowActive) {
               isRequestingMicPermission = true
@@ -100,6 +115,34 @@ class MainActivity : FragmentActivity() {
               } catch (_: Exception) {
                 isRequestingMicPermission = false
                 micPermissionFlowActive = false
+              }
+            }
+          }
+
+          fun requestNotificationPermissionSafely() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+              isRequestingMicPermission = true
+              try {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+              } catch (_: Exception) {
+                isRequestingMicPermission = false
+              }
+            } else {
+              hasNotificationPermission = true
+            }
+          }
+
+          fun openBatterySettingsSafely() {
+            val batteryIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            try {
+              startActivity(batteryIntent)
+            } catch (_: Exception) {
+              try {
+                val appIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                  data = Uri.fromParts("package", packageName, null)
+                }
+                startActivity(appIntent)
+              } catch (_: Exception) {
               }
             }
           }
@@ -120,6 +163,7 @@ class MainActivity : FragmentActivity() {
                     Manifest.permission.RECORD_AUDIO,
                   ) == PackageManager.PERMISSION_GRANTED
                   hasMicPermission = granted
+                  hasNotificationPermission = RadioNotifier.hasNotificationPermission(context)
                   if (granted) {
                     viewModel.onMicPermissionMissing(false)
                   }
@@ -177,6 +221,22 @@ class MainActivity : FragmentActivity() {
               onToggleAlarmMute = viewModel::toggleAlarmMute,
               onReconnect = viewModel::reconnect,
               onLogout = viewModel::logoutToLogin,
+              hasNotificationPermission = hasNotificationPermission,
+              onRequestNotificationPermission = { requestNotificationPermissionSafely() },
+              onToggleBackgroundMode = { enabled ->
+                if (enabled && !hasNotificationPermission) {
+                  requestNotificationPermissionSafely()
+                }
+                viewModel.toggleBackgroundMode(enabled)
+              },
+              onOpenBatterySettings = { openBatterySettingsSafely() },
+              onStartDirectCall = { member ->
+                viewModel.startDirectCall(member.id, member.label, member.number)
+              },
+              onStartDirectCallByNumber = viewModel::startDirectCallByNumber,
+              onAcceptDirectCall = viewModel::acceptDirectCall,
+              onRejectDirectCall = viewModel::rejectDirectCall,
+              onEndDirectCall = viewModel::endDirectCall,
             )
 
             AppScreen.Admin -> AdminScreen(
@@ -187,6 +247,7 @@ class MainActivity : FragmentActivity() {
               onSaveNewAdminCode = viewModel::saveNewAdminCode,
               onReconnect = viewModel::reconnect,
               onLogout = viewModel::logoutToLogin,
+              onSaveServerUrls = viewModel::saveServerUrls,
             )
           }
 

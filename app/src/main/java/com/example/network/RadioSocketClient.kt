@@ -4,7 +4,9 @@ import android.os.SystemClock
 import android.util.Log
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -30,6 +32,7 @@ enum class UserRole {
 
 enum class MemberStatus {
   TALKING,
+  IN_CALL,
   ONLINE,
   RECONNECTING,
   OFFLINE,
@@ -39,6 +42,8 @@ data class RoomMember(
   val id: Int,
   val label: String,
   val status: MemberStatus,
+  val number: Int = 0,
+  val inCall: Boolean = false,
 )
 
 sealed interface RadioSocketEvent {
@@ -49,6 +54,8 @@ sealed interface RadioSocketEvent {
     val members: List<RoomMember>,
     val floorSpeakerId: Int? = null,
     val floorSpeakerLabel: String? = null,
+    val selfNumber: Int = 0,
+    val selfLabel: String? = null,
   ) : RadioSocketEvent
 
   data class AuthFailed(val message: String) : RadioSocketEvent
@@ -66,9 +73,28 @@ sealed interface RadioSocketEvent {
     val offset: Int,
     val length: Int,
   ) : RadioSocketEvent
-  data class SenderStarted(val senderId: Int, val speakerLabel: String? = null) : RadioSocketEvent
-  data class SenderStopped(val senderId: Int) : RadioSocketEvent
+  data class SenderStarted(
+    val senderId: Int,
+    val speakerLabel: String? = null,
+    val isDirectCall: Boolean = false,
+  ) : RadioSocketEvent
+  data class SenderStopped(
+    val senderId: Int,
+    val isDirectCall: Boolean = false,
+  ) : RadioSocketEvent
   data class TxBusy(val speakerId: Int?, val speakerLabel: String?, val message: String) : RadioSocketEvent
+  data class MemberPresenceEvent(
+    val eventType: String,
+    val memberId: Int,
+    val number: Int,
+    val label: String,
+    val message: String,
+  ) : RadioSocketEvent
+  data class DirectCallIncoming(val peerId: Int, val peerLabel: String, val peerNumber: Int) : RadioSocketEvent
+  data class DirectCallRinging(val peerId: Int, val peerLabel: String, val peerNumber: Int) : RadioSocketEvent
+  data class DirectCallConnected(val peerId: Int, val peerLabel: String) : RadioSocketEvent
+  data class DirectCallEnded(val peerId: Int, val peerLabel: String?, val reason: String) : RadioSocketEvent
+  data class DirectCallError(val message: String) : RadioSocketEvent
   data class UserCodeUpdated(val ok: Boolean, val message: String) : RadioSocketEvent
   data class AdminCodeUpdated(val ok: Boolean, val newCode: String, val message: String) : RadioSocketEvent
   data class ConnectionQualityUpdated(val percent: Int, val rttMs: Int) : RadioSocketEvent
@@ -80,10 +106,12 @@ class RadioSocketClient(
 ) {
   private val client = OkHttpClient.Builder()
     .socketFactory(NoDelaySocketFactory())
-    .connectTimeout(25, TimeUnit.SECONDS)
+    .protocols(listOf(Protocol.HTTP_1_1))
+    .connectionPool(ConnectionPool(2, 60, TimeUnit.SECONDS))
+    .connectTimeout(20, TimeUnit.SECONDS)
     .readTimeout(0, TimeUnit.MILLISECONDS)
     .writeTimeout(15, TimeUnit.SECONDS)
-    .pingInterval(12, TimeUnit.SECONDS)
+    .pingInterval(10, TimeUnit.SECONDS)
     .retryOnConnectionFailure(true)
     .build()
 
@@ -240,6 +268,8 @@ class RadioSocketClient(
         val members = parseMembers(json)
         val floorId = json.optInt("floorSpeakerId", 0).takeIf { it > 0 }
         val floorLabel = json.optString("floorSpeakerLabel").takeIf { it.isNotBlank() }
+        val selfNumber = json.optInt("selfNumber", 0)
+        val selfLabel = json.optString("selfLabel").takeIf { it.isNotBlank() }
         startRttProbe()
         onEvent(
           RadioSocketEvent.Authenticated(
@@ -249,6 +279,8 @@ class RadioSocketClient(
             members = members,
             floorSpeakerId = floorId,
             floorSpeakerLabel = floorLabel,
+            selfNumber = selfNumber,
+            selfLabel = selfLabel,
           )
         )
       }
@@ -294,15 +326,17 @@ class RadioSocketClient(
       "tx_start" -> {
         val senderId = json.optInt("senderId", 0)
         val speakerLabel = json.optString("speakerLabel").takeIf { it.isNotBlank() }
+        val isDirect = json.optBoolean("isDirectCall", false)
         if (senderId > 0) {
-          onEvent(RadioSocketEvent.SenderStarted(senderId, speakerLabel))
+          onEvent(RadioSocketEvent.SenderStarted(senderId, speakerLabel, isDirect))
         }
       }
 
       "tx_stop" -> {
         val senderId = json.optInt("senderId", 0)
+        val isDirect = json.optBoolean("isDirectCall", false)
         if (senderId > 0) {
-          onEvent(RadioSocketEvent.SenderStopped(senderId))
+          onEvent(RadioSocketEvent.SenderStopped(senderId, isDirect))
         }
       }
 
@@ -311,6 +345,53 @@ class RadioSocketClient(
         val speakerLabel = json.optString("speakerLabel").takeIf { it.isNotBlank() }
         val message = json.optString("message").ifBlank { "شبکه مشغول است" }
         onEvent(RadioSocketEvent.TxBusy(speakerId, speakerLabel, message))
+      }
+
+      "member_event" -> {
+        val eventType = json.optString("event")
+        val memberId = json.optInt("memberId", 0)
+        val number = json.optInt("number", 0)
+        val label = json.optString("label").ifBlank { if (number > 0) "کاربر $number" else "کاربر" }
+        val message = json.optString("message").ifBlank { label }
+        onEvent(RadioSocketEvent.MemberPresenceEvent(eventType, memberId, number, label, message))
+      }
+
+      "direct_call_incoming" -> {
+        val peerId = json.optInt("peerId", 0)
+        val peerNumber = json.optInt("peerNumber", 0)
+        val peerLabel = json.optString("peerLabel").ifBlank { if (peerNumber > 0) "کاربر $peerNumber" else "کاربر" }
+        if (peerId > 0) {
+          onEvent(RadioSocketEvent.DirectCallIncoming(peerId, peerLabel, peerNumber))
+        }
+      }
+
+      "direct_call_ringing" -> {
+        val peerId = json.optInt("peerId", 0)
+        val peerNumber = json.optInt("peerNumber", 0)
+        val peerLabel = json.optString("peerLabel").ifBlank { if (peerNumber > 0) "کاربر $peerNumber" else "کاربر" }
+        if (peerId > 0) {
+          onEvent(RadioSocketEvent.DirectCallRinging(peerId, peerLabel, peerNumber))
+        }
+      }
+
+      "direct_call_connected" -> {
+        val peerId = json.optInt("peerId", 0)
+        val peerLabel = json.optString("peerLabel").ifBlank { "کاربر" }
+        if (peerId > 0) {
+          onEvent(RadioSocketEvent.DirectCallConnected(peerId, peerLabel))
+        }
+      }
+
+      "direct_call_ended" -> {
+        val peerId = json.optInt("peerId", 0)
+        val peerLabel = json.optString("peerLabel").takeIf { it.isNotBlank() }
+        val reason = json.optString("reason").ifBlank { "ended" }
+        onEvent(RadioSocketEvent.DirectCallEnded(peerId, peerLabel, reason))
+      }
+
+      "direct_call_error" -> {
+        val message = json.optString("message").ifBlank { "برقراری تماس ممکن نشد" }
+        onEvent(RadioSocketEvent.DirectCallError(message))
       }
 
       "update_user_code_result" -> {
@@ -334,15 +415,18 @@ class RadioSocketClient(
     for (i in 0 until array.length()) {
       val item = array.optJSONObject(i) ?: continue
       val id = item.optInt("id", 0)
-      val label = item.optString("label").ifBlank { "کاربر" }
+      val number = item.optInt("number", 0)
+      val inCall = item.optBoolean("inCall", false)
+      val label = item.optString("label").ifBlank { if (number > 0) "کاربر $number" else "کاربر" }
       val status = when (item.optString("status")) {
         "talking" -> MemberStatus.TALKING
+        "in_call" -> MemberStatus.IN_CALL
         "online" -> MemberStatus.ONLINE
         "reconnecting" -> MemberStatus.RECONNECTING
         else -> MemberStatus.OFFLINE
       }
       if (id > 0) {
-        result.add(RoomMember(id = id, label = label, status = status))
+        result.add(RoomMember(id = id, label = label, status = status, number = number, inCall = inCall))
       }
     }
     return result
@@ -364,6 +448,29 @@ class RadioSocketClient(
   fun sendTxStop() {
     val ws = webSocket ?: return
     ws.send(JSONObject().put("type", "tx_stop").toString())
+  }
+
+  fun sendDirectCallRequest(targetId: Int, targetNumber: Int = 0): Boolean {
+    val ws = webSocket ?: return false
+    val json = JSONObject().put("type", "direct_call_request")
+    if (targetId > 0) json.put("targetId", targetId)
+    if (targetNumber > 0) json.put("targetNumber", targetNumber)
+    return ws.send(json.toString())
+  }
+
+  fun sendDirectCallAccept(): Boolean {
+    val ws = webSocket ?: return false
+    return ws.send(JSONObject().put("type", "direct_call_accept").toString())
+  }
+
+  fun sendDirectCallReject(): Boolean {
+    val ws = webSocket ?: return false
+    return ws.send(JSONObject().put("type", "direct_call_reject").toString())
+  }
+
+  fun sendDirectCallEnd(): Boolean {
+    val ws = webSocket ?: return false
+    return ws.send(JSONObject().put("type", "direct_call_end").toString())
   }
 
   fun sendUpdateUserCode(newCode: String): Boolean {
@@ -483,7 +590,7 @@ class RadioSocketClient(
   companion object {
     private const val TAG = "RadioSocketClient"
     private const val HEADER_BYTES = 4
-    private const val MAX_SEND_QUEUE_BYTES = 2048L // ~12 compressed ADPCM frames (240ms cap)
+    private const val MAX_SEND_QUEUE_BYTES = 4096L // ~24 compressed ADPCM frames (~480ms resilience cap)
     private const val RTT_PING_INTERVAL_MS = 2_500L
     private const val CLOSE_AUTH_INVALID = 4003
     private const val CLOSE_CODE_CHANGED = 4004

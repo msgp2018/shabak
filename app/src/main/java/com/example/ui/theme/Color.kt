@@ -17,6 +17,7 @@ val TextMuted = Color(0xFF64748B)
 
 // Signal & status accents
 val SignalGreen = Color(0xFF22C55E)
+val SignalGreenGlow = Color(0xFF4ADE80)
 val SignalGreenDim = Color(0xFF14532D)
 
 val TransmitAmber = Color(0xFFFF6D00)
@@ -26,6 +27,10 @@ val TransmitDeep = Color(0xFF431A03)
 val ReceiveCyan = Color(0xFF06B6D4)
 val ReceiveGlow = Color(0xFF22D3EE)
 val ReceiveDeep = Color(0xFF083344)
+
+val ReceiveBlue = Color(0xFF3B82F6)
+val ReceiveBlueGlow = Color(0xFF60A5FA)
+val ReceiveBlueDeep = Color(0xFF0F264A)
 
 val AlertRed = Color(0xFFEF4444)
 val AlertRedDeep = Color(0xFF450A0A)
