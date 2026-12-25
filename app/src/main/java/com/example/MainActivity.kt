@@ -237,6 +237,11 @@ class MainActivity : FragmentActivity() {
               onAcceptDirectCall = viewModel::acceptDirectCall,
               onRejectDirectCall = viewModel::rejectDirectCall,
               onEndDirectCall = viewModel::endDirectCall,
+              onSilenceIncomingCall = viewModel::silenceIncomingCallAlert,
+              onToggleCallSilent = viewModel::toggleCallSilent,
+              onToggleCallVibrate = viewModel::toggleCallVibrate,
+              onToggleCallSpeaker = viewModel::toggleCallSpeakerphone,
+              onToggleCallHandsFree = viewModel::toggleCallHandsFreeMode,
             )
 
             AppScreen.Admin -> AdminScreen(

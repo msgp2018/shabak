@@ -153,6 +153,11 @@ fun RadioScreen(
   onAcceptDirectCall: () -> Unit = {},
   onRejectDirectCall: () -> Unit = {},
   onEndDirectCall: () -> Unit = {},
+  onSilenceIncomingCall: () -> Unit = {},
+  onToggleCallSilent: () -> Unit = {},
+  onToggleCallVibrate: () -> Unit = {},
+  onToggleCallSpeaker: () -> Unit = {},
+  onToggleCallHandsFree: () -> Unit = {},
 ) {
   BackHandler { onLogout() }
 
@@ -512,9 +517,14 @@ fun RadioScreen(
         Spacer(modifier = Modifier.height(10.dp))
         DirectCallBannerCard(
           callState = uiState.directCallState,
+          isHandsFreeEnabled = uiState.isCallHandsFreeEnabled,
+          isSpeakerEnabled = uiState.isCallSpeakerEnabled,
           onAccept = onAcceptDirectCall,
           onReject = onRejectDirectCall,
           onEnd = onEndDirectCall,
+          onSilenceRing = onSilenceIncomingCall,
+          onToggleHandsFree = onToggleCallHandsFree,
+          onToggleSpeaker = onToggleCallSpeaker,
         )
       }
 
@@ -547,6 +557,7 @@ fun RadioScreen(
           isBusyAlert = isBusyAlert,
           isChannelBusy = isChannelBusy,
           inDirectCall = inDirectCall,
+          isHandsFreeCall = inDirectCall && uiState.isCallHandsFreeEnabled,
           audioLevel = activeLevel,
           hasMicPermission = hasMicPermission,
           onRequestMicPermission = onRequestMicPermission,
@@ -749,18 +760,18 @@ fun RadioScreen(
             Surface(
               onClick = { showDialerSheet = true },
               modifier = Modifier
-                .weight(1.1f)
-                .heightIn(min = 48.dp)
+                .weight(1.2f)
+                .heightIn(min = 50.dp)
                 .testTag("direct_call_dock_button"),
-              shape = RoundedCornerShape(12.dp),
+              shape = RoundedCornerShape(14.dp),
               color = if (inDirectCall) ReceiveBlueDeep else CarbonHigh,
               border = BorderStroke(
                 1.dp,
-                if (inDirectCall) ReceiveBlueGlow.copy(alpha = 0.65f) else SignalGreen.copy(alpha = 0.35f),
+                if (inDirectCall) ReceiveBlueGlow.copy(alpha = 0.65f) else SignalGreen.copy(alpha = 0.45f),
               ),
             ) {
               Row(
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
               ) {
@@ -768,83 +779,45 @@ fun RadioScreen(
                   imageVector = Icons.Rounded.Call,
                   contentDescription = stringResource(R.string.cd_direct_call),
                   tint = if (inDirectCall) ReceiveBlueGlow else SignalGreenGlow,
-                  modifier = Modifier.size(17.dp),
+                  modifier = Modifier.size(19.dp),
                 )
-                Spacer(modifier = Modifier.width(5.dp))
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(
                   text = stringResource(R.string.ptt_direct_call_short),
-                  style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                   color = if (inDirectCall) ReceiveBlueGlow else TextPrimary,
                   maxLines = 1,
                 )
               }
             }
 
-            // Alarm Mute toggle
+            // Unified Settings sheet (Audio, Call Silent, Vibrate, Earpiece/Speaker, Alarm, Background)
             Surface(
-              onClick = onToggleAlarmMute,
+              onClick = { showSettingsSheet = true },
               modifier = Modifier
                 .weight(0.95f)
-                .heightIn(min = 48.dp)
-                .testTag("alarm_mute_toggle_button"),
-              shape = RoundedCornerShape(12.dp),
-              color = if (uiState.isAlarmMuted) AlertRedDeep else CarbonHigh,
-              border = BorderStroke(
-                1.dp,
-                if (uiState.isAlarmMuted) AlertRed.copy(alpha = 0.55f) else BevelLine,
-              ),
+                .heightIn(min = 50.dp)
+                .testTag("settings_dock_button"),
+              shape = RoundedCornerShape(14.dp),
+              color = CarbonHigh,
+              border = BorderStroke(1.dp, BevelLine),
             ) {
               Row(
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
               ) {
                 Icon(
-                  imageVector = if (uiState.isAlarmMuted) Icons.Rounded.NotificationsOff else Icons.Rounded.NotificationsActive,
-                  contentDescription = stringResource(R.string.cd_toggle_alarm),
-                  tint = if (uiState.isAlarmMuted) AlertRed else WarningYellow,
-                  modifier = Modifier.size(17.dp),
+                  imageVector = Icons.Rounded.Settings,
+                  contentDescription = stringResource(R.string.cd_open_settings),
+                  tint = TextSecondary,
+                  modifier = Modifier.size(19.dp),
                 )
-                Spacer(modifier = Modifier.width(5.dp))
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                  text = stringResource(if (uiState.isAlarmMuted) R.string.ptt_alarm_muted else R.string.ptt_alarm_on),
-                  style = MaterialTheme.typography.labelMedium,
-                  color = if (uiState.isAlarmMuted) AlertRed else TextPrimary,
-                  maxLines = 1,
-                )
-              }
-            }
-
-            // Speaker Mute toggle
-            Surface(
-              onClick = onToggleMute,
-              modifier = Modifier
-                .weight(0.95f)
-                .heightIn(min = 48.dp)
-                .testTag("mute_toggle_button"),
-              shape = RoundedCornerShape(12.dp),
-              color = if (uiState.isSpeakerMuted) AlertRedDeep else CarbonHigh,
-              border = BorderStroke(
-                1.dp,
-                if (uiState.isSpeakerMuted) AlertRed.copy(alpha = 0.55f) else BevelLine,
-              ),
-            ) {
-              Row(
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
-              ) {
-                Icon(
-                  imageVector = if (uiState.isSpeakerMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                  contentDescription = stringResource(R.string.cd_toggle_mute),
-                  tint = if (uiState.isSpeakerMuted) AlertRed else SignalGreen,
-                  modifier = Modifier.size(17.dp),
-                )
-                Spacer(modifier = Modifier.width(5.dp))
-                Text(
-                  text = stringResource(if (uiState.isSpeakerMuted) R.string.ptt_speaker_muted else R.string.ptt_speaker_on),
-                  style = MaterialTheme.typography.labelMedium,
-                  color = if (uiState.isSpeakerMuted) AlertRed else TextPrimary,
+                  text = stringResource(R.string.ptt_settings_short),
+                  style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                  color = TextPrimary,
                   maxLines = 1,
                 )
               }
@@ -889,8 +862,18 @@ fun RadioScreen(
 
     if (showSettingsSheet) {
       BackgroundSettingsSheet(
+        isSpeakerMuted = uiState.isSpeakerMuted,
+        isAlarmMuted = uiState.isAlarmMuted,
+        isCallSilent = uiState.isCallSilent,
+        isCallVibrateEnabled = uiState.isCallVibrateEnabled,
+        isCallSpeakerDefault = uiState.isCallSpeakerEnabled,
         isBackgroundEnabled = uiState.isBackgroundEnabled,
         hasNotificationPermission = hasNotificationPermission,
+        onToggleSpeakerMute = onToggleMute,
+        onToggleAlarmMute = onToggleAlarmMute,
+        onToggleCallSilent = onToggleCallSilent,
+        onToggleCallVibrate = onToggleCallVibrate,
+        onToggleCallSpeakerDefault = onToggleCallSpeaker,
         onToggleBackground = onToggleBackgroundMode,
         onRequestNotificationPermission = onRequestNotificationPermission,
         onOpenBatterySettings = onOpenBatterySettings,
@@ -910,6 +893,7 @@ private fun TacticalPttControl(
   isBusyAlert: Boolean,
   isChannelBusy: Boolean,
   inDirectCall: Boolean,
+  isHandsFreeCall: Boolean = false,
   audioLevel: Float,
   hasMicPermission: Boolean,
   onRequestMicPermission: () -> Unit,
@@ -922,6 +906,7 @@ private fun TacticalPttControl(
   val latestRequestMic by rememberUpdatedState(onRequestMicPermission)
   val latestStart by rememberUpdatedState(onPttStart)
   val latestStop by rememberUpdatedState(onPttStop)
+  val latestHandsFree by rememberUpdatedState(isHandsFreeCall)
 
   val inf = rememberInfiniteTransition(label = "sonarPulse")
   val sonarProgress by inf.animateFloat(
@@ -1118,6 +1103,10 @@ private fun TacticalPttControl(
               waitForUpOrCancellation()
               return@awaitEachGesture
             }
+            if (latestHandsFree) {
+              waitForUpOrCancellation()
+              return@awaitEachGesture
+            }
 
             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
             latestStart()
@@ -1157,6 +1146,7 @@ private fun TacticalPttControl(
         Text(
           text = when {
             !isConnected -> stringResource(R.string.status_disconnected)
+            isHandsFreeCall -> stringResource(R.string.ptt_handsfree_label)
             isBusyAlert -> stringResource(R.string.ptt_channel_busy_button)
             isTransmitting -> stringResource(R.string.ptt_transmitting)
             isReceiving -> stringResource(R.string.ptt_live_badge_rx)
@@ -1174,16 +1164,20 @@ private fun TacticalPttControl(
           textAlign = TextAlign.Center,
         )
 
-        if (isConnected && !isTransmitting && !isBusyAlert && !isChannelBusy && !isReceiving) {
+        if (isConnected && (isHandsFreeCall || (!isTransmitting && !isBusyAlert && !isChannelBusy && !isReceiving))) {
           Spacer(modifier = Modifier.height(4.dp))
           Text(
-            text = if (inDirectCall) {
-              stringResource(R.string.ptt_direct_call_short)
-            } else {
-              stringResource(R.string.ptt_live_badge_standby)
+            text = when {
+              isHandsFreeCall -> stringResource(R.string.ptt_handsfree_sub)
+              inDirectCall -> stringResource(R.string.ptt_direct_call_short)
+              else -> stringResource(R.string.ptt_live_badge_standby)
             },
             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-            color = if (inDirectCall) ReceiveBlueGlow else SignalGreenGlow.copy(alpha = 0.85f),
+            color = when {
+              isHandsFreeCall && isTransmitting -> CarbonBg.copy(alpha = 0.85f)
+              isHandsFreeCall || inDirectCall -> ReceiveBlueGlow
+              else -> SignalGreenGlow.copy(alpha = 0.85f)
+            },
             modifier = Modifier.alpha(0.9f),
           )
         }

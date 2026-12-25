@@ -37,6 +37,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
       serverUrl = serverPrefs.getServerUrl(),
       fallbackServerUrl = serverPrefs.getFallbackServerUrl(),
       isAlarmMuted = serverPrefs.isAlarmMuted(),
+      isCallSilent = serverPrefs.isCallSilent(),
+      isCallVibrateEnabled = serverPrefs.isCallVibrateEnabled(),
+      isCallSpeakerEnabled = serverPrefs.isCallSpeakerDefault(),
       isBackgroundEnabled = serverPrefs.isBackgroundEnabled(),
       biometricLoginAvailable = biometricStore.isBiometricAvailable() && biometricStore.hasSavedCode(),
     )
@@ -355,8 +358,14 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun stopTransmitting(playTone: Boolean = true) {
-    val wasTransmitting = _uiState.value.isTransmitting
+  fun stopTransmitting(playTone: Boolean = true, forceStopInHandsFree: Boolean = false) {
+    val state = _uiState.value
+    val keepHandsFreeActive = !forceStopInHandsFree &&
+      state.directCallState is DirectCallState.Active &&
+      state.isCallHandsFreeEnabled
+    if (keepHandsFreeActive) return
+
+    val wasTransmitting = state.isTransmitting
     txTimerJob?.cancel()
     txTimerJob = null
 
@@ -395,6 +404,84 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     _uiState.update { it.copy(isAlarmMuted = newMuted) }
     if (!newMuted) {
       tonePlayer.playConfirm()
+    }
+  }
+
+  fun toggleCallSilent() {
+    val newSilent = !_uiState.value.isCallSilent
+    serverPrefs.setCallSilent(newSilent)
+    _uiState.update { it.copy(isCallSilent = newSilent) }
+    if (newSilent) {
+      tonePlayer.silenceIncomingCallRingtone()
+    } else {
+      tonePlayer.playConfirm()
+    }
+  }
+
+  fun toggleCallVibrate() {
+    val newVibrate = !_uiState.value.isCallVibrateEnabled
+    serverPrefs.setCallVibrateEnabled(newVibrate)
+    _uiState.update { it.copy(isCallVibrateEnabled = newVibrate) }
+    if (newVibrate) {
+      tonePlayer.vibrateTxStart()
+    }
+  }
+
+  fun silenceIncomingCallAlert() {
+    tonePlayer.silenceIncomingCallRingtone()
+  }
+
+  fun toggleCallSpeakerphone() {
+    val newSpeaker = !_uiState.value.isCallSpeakerEnabled
+    serverPrefs.setCallSpeakerDefault(newSpeaker)
+    _uiState.update { it.copy(isCallSpeakerEnabled = newSpeaker) }
+    if (_uiState.value.directCallState is DirectCallState.Active) {
+      audioEngine.setCallSpeakerphone(newSpeaker)
+    }
+  }
+
+  fun toggleCallHandsFreeMode() {
+    val state = _uiState.value
+    val nextHandsFree = !state.isCallHandsFreeEnabled
+    _uiState.update { it.copy(isCallHandsFreeEnabled = nextHandsFree) }
+    if (state.directCallState is DirectCallState.Active) {
+      if (nextHandsFree) {
+        startHandsFreeCallAudio()
+      } else {
+        stopTransmitting(playTone = false, forceStopInHandsFree = true)
+      }
+    }
+  }
+
+  private fun startHandsFreeCallAudio() {
+    val state = _uiState.value
+    if (state.screen != AppScreen.Radio || state.connectionStatus != ConnectionStatus.CONNECTED) return
+    if (state.directCallState !is DirectCallState.Active) return
+    if (state.isTransmitting) return
+
+    socketClient.sendTxStart()
+    val startedAt = SystemClock.elapsedRealtime()
+    _uiState.update {
+      it.copy(
+        isTransmitting = true,
+        txElapsedMs = 0L,
+        radioErrorBanner = null,
+        micPermissionMissing = false,
+      )
+    }
+    val started = audioEngine.startRecording()
+    if (!started) {
+      socketClient.sendTxStop()
+      _uiState.update { it.copy(isTransmitting = false, txElapsedMs = 0L) }
+      return
+    }
+    txTimerJob?.cancel()
+    txTimerJob = viewModelScope.launch {
+      while (true) {
+        delay(250L)
+        val elapsed = SystemClock.elapsedRealtime() - startedAt
+        _uiState.update { if (it.isTransmitting) it.copy(txElapsedMs = elapsed) else it }
+      }
     }
   }
 
@@ -486,19 +573,24 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
   fun acceptDirectCall() {
     if (_uiState.value.directCallState !is DirectCallState.RingingIn) return
-    stopTransmitting(playTone = false)
+    tonePlayer.stopIncomingCallAlert()
+    stopTransmitting(playTone = false, forceStopInHandsFree = true)
     RadioNotifier.cancelIncomingCall(appContext)
     socketClient.sendDirectCallAccept()
   }
 
   fun rejectDirectCall() {
+    tonePlayer.stopIncomingCallAlert()
     RadioNotifier.cancelIncomingCall(appContext)
     socketClient.sendDirectCallReject()
+    audioEngine.setCallAudioMode(active = false, speakerphone = false)
     _uiState.update { it.copy(directCallState = DirectCallState.Idle) }
   }
 
   fun endDirectCall() {
-    stopTransmitting(playTone = false)
+    tonePlayer.stopIncomingCallAlert()
+    stopTransmitting(playTone = false, forceStopInHandsFree = true)
+    audioEngine.setCallAudioMode(active = false, speakerphone = false)
     RadioNotifier.cancelIncomingCall(appContext)
     socketClient.sendDirectCallEnd()
     _uiState.update { it.copy(directCallState = DirectCallState.Idle) }
@@ -636,11 +728,14 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
       return
     }
 
-    // Always release microphone when leaving screen so audio is never captured unexpectedly
-    stopTransmitting(playTone = false)
+    // Release mic unless we are in an active direct phone call (e.g. held to ear / locked briefly)
+    val inActiveDirectCall = state.directCallState is DirectCallState.Active
+    if (!inActiveDirectCall) {
+      stopTransmitting(playTone = false, forceStopInHandsFree = true)
+    }
 
-    // Keep WebSocket & incoming audio/notifications live in background ONLY when user opted in
-    if (state.isBackgroundEnabled && state.screen == AppScreen.Radio && !sessionCode.isNullOrEmpty()) {
+    // Keep WebSocket & incoming audio/notifications live in background when opted in or during an active call
+    if ((state.isBackgroundEnabled || inActiveDirectCall) && state.screen == AppScreen.Radio && !sessionCode.isNullOrEmpty()) {
       val statusText = if (state.connectionStatus == ConnectionStatus.CONNECTED) {
         appContext.getString(R.string.notif_service_online, state.onlineCount)
       } else {
@@ -683,7 +778,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun logoutToLogin() {
-    stopTransmitting(playTone = false)
+    tonePlayer.stopIncomingCallAlert()
+    stopTransmitting(playTone = false, forceStopInHandsFree = true)
     authTimeoutJob?.cancel()
     pendingRetryJob?.cancel()
     autoReconnectJob?.cancel()
@@ -1008,15 +1104,18 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         is RadioSocketEvent.DirectCallIncoming -> {
-          tonePlayer.playRxStart()
-          tonePlayer.vibrateRxStart()
+          val cur = _uiState.value
+          tonePlayer.startIncomingCallAlert(
+            vibrate = cur.isCallVibrateEnabled,
+            playRingtone = !cur.isCallSilent && !cur.isAlarmMuted,
+          )
           _uiState.update {
             it.copy(directCallState = DirectCallState.RingingIn(event.peerId, event.peerLabel))
           }
           RadioNotifier.notifyIncomingCall(
             context = appContext,
             callerLabel = event.peerLabel,
-            isMuted = _uiState.value.isAlarmMuted,
+            isMuted = cur.isCallSilent || cur.isAlarmMuted,
           )
         }
 
@@ -1027,12 +1126,15 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         is RadioSocketEvent.DirectCallConnected -> {
+          tonePlayer.stopIncomingCallAlert()
           RadioNotifier.cancelIncomingCall(appContext)
-          tonePlayer.playConfirm()
           tonePlayer.vibrateTxStart()
+          val useSpeaker = _uiState.value.isCallSpeakerEnabled
+          audioEngine.setCallAudioMode(active = true, speakerphone = useSpeaker)
           _uiState.update {
             it.copy(
               directCallState = DirectCallState.Active(event.peerId, event.peerLabel),
+              isCallHandsFreeEnabled = true,
               channelBusyBanner = null,
               isBusyAlertActive = false,
             )
@@ -1041,11 +1143,15 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             appContext.getString(R.string.direct_call_connected_banner, event.peerLabel),
             isAlert = false,
           )
+          // Automatically open live full-duplex two-way voice for BOTH peers without holding PTT
+          startHandsFreeCallAudio()
         }
 
         is RadioSocketEvent.DirectCallEnded -> {
+          tonePlayer.stopIncomingCallAlert()
           RadioNotifier.cancelIncomingCall(appContext)
-          stopTransmitting(playTone = false)
+          stopTransmitting(playTone = false, forceStopInHandsFree = true)
+          audioEngine.setCallAudioMode(active = false, speakerphone = false)
           tonePlayer.playTxStop()
           _uiState.update { it.copy(directCallState = DirectCallState.Idle) }
           val msg = when (event.reason) {
@@ -1057,6 +1163,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         is RadioSocketEvent.DirectCallError -> {
+          tonePlayer.stopIncomingCallAlert()
+          audioEngine.setCallAudioMode(active = false, speakerphone = false)
           _uiState.update { it.copy(directCallState = DirectCallState.Idle) }
           tonePlayer.playDisconnectError()
           showPresenceBanner(event.message, isAlert = true)
@@ -1266,6 +1374,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   override fun onCleared() {
+    tonePlayer.stopIncomingCallAlert()
     authTimeoutJob?.cancel()
     pendingRetryJob?.cancel()
     autoReconnectJob?.cancel()

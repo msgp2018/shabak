@@ -3,6 +3,7 @@ package com.example.audio
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -10,6 +11,8 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
+import android.os.PowerManager
 import android.os.Process
 import android.util.Log
 import java.util.concurrent.ConcurrentHashMap
@@ -37,6 +40,9 @@ class PttAudioEngine(
 ) {
   private val audioManager =
     context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+  private val powerManager =
+    context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+  private var proximityWakeLock: PowerManager.WakeLock? = null
 
   private val isRecording = AtomicBoolean(false)
   private val isPlaybackRunning = AtomicBoolean(false)
@@ -63,6 +69,8 @@ class PttAudioEngine(
   private val senderStreams = ConcurrentHashMap<Int, SenderStream>()
   private val audioCipher = E2eAudioCipher()
   @Volatile private var highLatencyMode: Boolean = false
+  @Volatile private var isCallAudioMode: Boolean = false
+  @Volatile private var callSpeakerEnabled: Boolean = false
 
   fun setEncryptionKey(passcode: String?) {
     audioCipher.setRoomPasscode(passcode)
@@ -76,11 +84,140 @@ class PttAudioEngine(
     isMuted.set(muted)
   }
 
+  /**
+   * Switches between normal media radio playback and real phone-call voice routing
+   * (MODE_IN_COMMUNICATION + earpiece default + OS acoustic echo cancellation).
+   */
+  fun setCallAudioMode(active: Boolean, speakerphone: Boolean = false) {
+    val changedMode = isCallAudioMode != active
+    isCallAudioMode = active
+    callSpeakerEnabled = if (active) speakerphone else false
+
+    if (active) {
+      applyCallAudioRouting(speakerphone)
+    } else {
+      restoreNormalAudioRouting()
+    }
+
+    if (changedMode && isPlaybackRunning.get()) {
+      restartPlaybackForRouteChange()
+    }
+  }
+
+  fun setCallSpeakerphone(speakerphone: Boolean) {
+    callSpeakerEnabled = speakerphone
+    if (isCallAudioMode) {
+      applyCallAudioRouting(speakerphone)
+    }
+  }
+
+  private fun applyCallAudioRouting(speakerphone: Boolean) {
+    try {
+      audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+    } catch (e: Exception) {
+      Log.w(TAG, "Unable to enter MODE_IN_COMMUNICATION", e)
+    }
+
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val targetType = if (speakerphone) {
+          AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        } else {
+          AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+        }
+        val device = audioManager.availableCommunicationDevices.firstOrNull { it.type == targetType }
+        if (device != null) {
+          audioManager.setCommunicationDevice(device)
+        } else {
+          @Suppress("DEPRECATION")
+          audioManager.isSpeakerphoneOn = speakerphone
+        }
+      } else {
+        @Suppress("DEPRECATION")
+        audioManager.isSpeakerphoneOn = speakerphone
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "Unable to switch call output route", e)
+    }
+
+    if (speakerphone) {
+      releaseProximityWakeLock()
+    } else {
+      acquireProximityWakeLock()
+    }
+  }
+
+  private fun restoreNormalAudioRouting() {
+    releaseProximityWakeLock()
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        audioManager.clearCommunicationDevice()
+      }
+      @Suppress("DEPRECATION")
+      audioManager.isSpeakerphoneOn = false
+    } catch (e: Exception) {
+      Log.w(TAG, "Unable to clear communication device", e)
+    }
+    try {
+      audioManager.mode = AudioManager.MODE_NORMAL
+    } catch (e: Exception) {
+      Log.w(TAG, "Unable to restore MODE_NORMAL", e)
+    }
+  }
+
+  private fun acquireProximityWakeLock() {
+    try {
+      val pm = powerManager ?: return
+      if (!pm.isWakeLockLevelSupported(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK)) return
+      val existing = proximityWakeLock
+      if (existing != null && existing.isHeld) return
+      val wl = existing ?: pm.newWakeLock(
+        PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK,
+        "daftarche:call_proximity",
+      ).apply {
+        setReferenceCounted(false)
+      }
+      proximityWakeLock = wl
+      wl.acquire(2 * 60 * 60 * 1000L)
+    } catch (e: Exception) {
+      Log.w(TAG, "Proximity wake lock unavailable", e)
+    }
+  }
+
+  private fun releaseProximityWakeLock() {
+    try {
+      proximityWakeLock?.let { wl ->
+        if (wl.isHeld) {
+          wl.release()
+        }
+      }
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun restartPlaybackForRouteChange() {
+    isPlaybackRunning.set(false)
+    val thread = playbackThread
+    playbackThread = null
+    if (thread != null && thread != Thread.currentThread()) {
+      thread.interrupt()
+      try {
+        thread.join(250)
+      } catch (_: InterruptedException) {
+      }
+    }
+    startPlayback()
+  }
+
   fun startPlayback() {
     if (isPlaybackRunning.getAndSet(true)) return
 
     try {
-      audioManager.mode = AudioManager.MODE_NORMAL
+      audioManager.mode = if (isCallAudioMode) {
+        AudioManager.MODE_IN_COMMUNICATION
+      } else {
+        AudioManager.MODE_NORMAL
+      }
     } catch (_: Exception) {
     }
 
@@ -96,7 +233,13 @@ class PttAudioEngine(
     val bufferBytes = maxOf(minBufBytes, FRAME_BYTES * 2)
 
     val attrs = AudioAttributes.Builder()
-      .setUsage(AudioAttributes.USAGE_MEDIA)
+      .setUsage(
+        if (isCallAudioMode) {
+          AudioAttributes.USAGE_VOICE_COMMUNICATION
+        } else {
+          AudioAttributes.USAGE_MEDIA
+        }
+      )
       .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
       .build()
 
@@ -534,6 +677,9 @@ class PttAudioEngine(
       } catch (_: InterruptedException) {
       }
     }
+    isCallAudioMode = false
+    callSpeakerEnabled = false
+    restoreNormalAudioRouting()
     senderStreams.clear()
   }
 

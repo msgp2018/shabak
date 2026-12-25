@@ -20,19 +20,29 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CallEnd
+import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.PhoneInTalk
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -208,9 +218,14 @@ fun LiveVuQualityMeter(
 @Composable
 fun DirectCallBannerCard(
   callState: DirectCallState,
+  isHandsFreeEnabled: Boolean = true,
+  isSpeakerEnabled: Boolean = false,
   onAccept: () -> Unit,
   onReject: () -> Unit,
   onEnd: () -> Unit,
+  onSilenceRing: () -> Unit = {},
+  onToggleHandsFree: () -> Unit = {},
+  onToggleSpeaker: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   if (callState is DirectCallState.Idle) return
@@ -280,6 +295,16 @@ fun DirectCallBannerCard(
                 text = stringResource(R.string.direct_call_incoming_from, callState.peerLabel),
                 style = MaterialTheme.typography.bodySmall,
                 color = TextPrimary,
+              )
+            }
+            IconButton(
+              onClick = onSilenceRing,
+              modifier = Modifier.testTag("silence_ringing_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.NotificationsOff,
+                contentDescription = stringResource(R.string.direct_call_silence_ring),
+                tint = WarningYellow,
               )
             }
           }
@@ -366,53 +391,139 @@ fun DirectCallBannerCard(
       }
 
       is DirectCallState.Active -> {
-        Row(
+        Column(
           modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.SpaceBetween,
+            .padding(13.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
           Row(
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
           ) {
             Box(
               modifier = Modifier
-                .size(34.dp)
-                .background(ReceiveBlue.copy(alpha = 0.25f), CircleShape),
+                .size(38.dp)
+                .background(
+                  if (isHandsFreeEnabled) SignalGreen.copy(alpha = 0.22f) else ReceiveBlue.copy(alpha = 0.25f),
+                  CircleShape,
+                ),
               contentAlignment = Alignment.Center,
             ) {
-              Icon(Icons.Rounded.Call, contentDescription = null, tint = ReceiveBlueGlow, modifier = Modifier.size(18.dp))
+              Icon(
+                imageVector = Icons.Rounded.PhoneInTalk,
+                contentDescription = null,
+                tint = if (isHandsFreeEnabled) SignalGreenGlow else ReceiveBlueGlow,
+                modifier = Modifier.size(20.dp),
+              )
             }
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
               Text(
                 text = stringResource(R.string.direct_call_active_with, callState.peerLabel),
                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                 color = ReceiveBlueGlow,
               )
               Text(
-                text = stringResource(R.string.direct_call_active_hint),
+                text = stringResource(
+                  if (isHandsFreeEnabled) R.string.direct_call_active_hint else R.string.direct_call_ptt_hint
+                ),
                 style = MaterialTheme.typography.labelSmall,
                 color = TextSecondary,
               )
             }
+            Button(
+              onClick = onEnd,
+              modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag("direct_call_end_button"),
+              shape = RoundedCornerShape(12.dp),
+              colors = ButtonDefaults.buttonColors(
+                containerColor = AlertRed,
+                contentColor = TextPrimary,
+              ),
+            ) {
+              Icon(Icons.Rounded.CallEnd, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(4.dp))
+              Text(stringResource(R.string.direct_call_end), fontWeight = FontWeight.Bold)
+            }
           }
-          Button(
-            onClick = onEnd,
-            modifier = Modifier
-              .heightIn(min = 48.dp)
-              .testTag("direct_call_end_button"),
-            shape = RoundedCornerShape(12.dp),
-            colors = ButtonDefaults.buttonColors(
-              containerColor = AlertRed,
-              contentColor = TextPrimary,
-            ),
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            Icon(Icons.Rounded.CallEnd, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(modifier = Modifier.width(4.dp))
-            Text(stringResource(R.string.direct_call_end), fontWeight = FontWeight.Bold)
+            Surface(
+              onClick = onToggleHandsFree,
+              modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .testTag("call_handsfree_toggle_button"),
+              shape = RoundedCornerShape(12.dp),
+              color = if (isHandsFreeEnabled) SignalGreenDim else CarbonHigh,
+              border = BorderStroke(
+                1.dp,
+                if (isHandsFreeEnabled) SignalGreenGlow.copy(alpha = 0.7f) else BevelLine,
+              ),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Mic,
+                  contentDescription = null,
+                  tint = if (isHandsFreeEnabled) SignalGreenGlow else TextSecondary,
+                  modifier = Modifier.size(17.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = stringResource(
+                    if (isHandsFreeEnabled) R.string.direct_call_handsfree_on else R.string.direct_call_handsfree_off
+                  ),
+                  style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                  color = if (isHandsFreeEnabled) SignalGreenGlow else TextPrimary,
+                  maxLines = 1,
+                )
+              }
+            }
+
+            Surface(
+              onClick = onToggleSpeaker,
+              modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .testTag("call_earpiece_speaker_button"),
+              shape = RoundedCornerShape(12.dp),
+              color = if (isSpeakerEnabled) ReceiveBlue.copy(alpha = 0.22f) else CarbonHigh,
+              border = BorderStroke(
+                1.dp,
+                if (isSpeakerEnabled) ReceiveBlueGlow.copy(alpha = 0.7f) else BevelLine,
+              ),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+              ) {
+                Icon(
+                  imageVector = if (isSpeakerEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.Rounded.Hearing,
+                  contentDescription = null,
+                  tint = if (isSpeakerEnabled) ReceiveBlueGlow else SignalGreenGlow,
+                  modifier = Modifier.size(17.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = stringResource(
+                    if (isSpeakerEnabled) R.string.direct_call_speaker else R.string.direct_call_earpiece
+                  ),
+                  style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                  color = if (isSpeakerEnabled) ReceiveBlueGlow else TextPrimary,
+                  maxLines = 1,
+                )
+              }
+            }
           }
         }
       }
@@ -425,8 +536,18 @@ fun DirectCallBannerCard(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BackgroundSettingsSheet(
+  isSpeakerMuted: Boolean = false,
+  isAlarmMuted: Boolean = false,
+  isCallSilent: Boolean = false,
+  isCallVibrateEnabled: Boolean = true,
+  isCallSpeakerDefault: Boolean = false,
   isBackgroundEnabled: Boolean,
   hasNotificationPermission: Boolean,
+  onToggleSpeakerMute: () -> Unit = {},
+  onToggleAlarmMute: () -> Unit = {},
+  onToggleCallSilent: () -> Unit = {},
+  onToggleCallVibrate: () -> Unit = {},
+  onToggleCallSpeakerDefault: () -> Unit = {},
   onToggleBackground: (Boolean) -> Unit,
   onRequestNotificationPermission: () -> Unit,
   onOpenBatterySettings: () -> Unit,
@@ -442,9 +563,10 @@ fun BackgroundSettingsSheet(
     Column(
       modifier = Modifier
         .fillMaxWidth()
+        .verticalScroll(rememberScrollState())
         .padding(horizontal = 20.dp)
         .padding(bottom = 28.dp),
-      verticalArrangement = Arrangement.spacedBy(14.dp),
+      verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
       Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -463,48 +585,80 @@ fun BackgroundSettingsSheet(
         )
       }
 
-      Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = CarbonHigh.copy(alpha = 0.7f),
-        border = BorderStroke(
-          1.dp,
-          if (isBackgroundEnabled) SignalGreen.copy(alpha = 0.55f) else BevelLine,
-        ),
-      ) {
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-          Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-          ) {
-            Text(
-              text = stringResource(R.string.bg_mode_title),
-              style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-              color = TextPrimary,
-            )
-            Text(
-              text = stringResource(R.string.bg_mode_desc),
-              style = MaterialTheme.typography.bodySmall,
-              color = TextSecondary,
-            )
-          }
-          Spacer(modifier = Modifier.width(12.dp))
-          Switch(
-            checked = isBackgroundEnabled,
-            onCheckedChange = onToggleBackground,
-            modifier = Modifier.testTag("background_mode_switch"),
-            colors = SwitchDefaults.colors(
-              checkedThumbColor = CarbonBg,
-              checkedTrackColor = SignalGreen,
-            ),
-          )
-        }
-      }
+      Text(
+        text = stringResource(R.string.settings_section_audio),
+        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+        color = SignalGreenGlow,
+      )
+
+      SettingsSwitchCard(
+        icon = if (isSpeakerMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+        iconTint = if (isSpeakerMuted) AlertRed else SignalGreen,
+        title = stringResource(R.string.settings_speaker_title),
+        subtitle = stringResource(R.string.settings_speaker_desc),
+        checked = !isSpeakerMuted,
+        onCheckedChange = { onToggleSpeakerMute() },
+        switchTestTag = "settings_speaker_mute_switch",
+      )
+
+      SettingsSwitchCard(
+        icon = if (isAlarmMuted) Icons.Rounded.NotificationsOff else Icons.Rounded.NotificationsActive,
+        iconTint = if (isAlarmMuted) AlertRed else WarningYellow,
+        title = stringResource(R.string.settings_alarm_title),
+        subtitle = stringResource(R.string.settings_alarm_desc),
+        checked = !isAlarmMuted,
+        onCheckedChange = { onToggleAlarmMute() },
+        switchTestTag = "settings_alarm_mute_switch",
+      )
+
+      SettingsSwitchCard(
+        icon = Icons.Rounded.NotificationsOff,
+        iconTint = if (isCallSilent) AlertRed else TextSecondary,
+        title = stringResource(R.string.settings_call_silent_title),
+        subtitle = stringResource(R.string.settings_call_silent_desc),
+        checked = isCallSilent,
+        onCheckedChange = { onToggleCallSilent() },
+        switchTestTag = "settings_call_silent_switch",
+        activeAccent = WarningYellow,
+      )
+
+      SettingsSwitchCard(
+        icon = Icons.Rounded.Vibration,
+        iconTint = if (isCallVibrateEnabled) SignalGreenGlow else TextMuted,
+        title = stringResource(R.string.settings_call_vibrate_title),
+        subtitle = stringResource(R.string.settings_call_vibrate_desc),
+        checked = isCallVibrateEnabled,
+        onCheckedChange = { onToggleCallVibrate() },
+        switchTestTag = "settings_call_vibrate_switch",
+      )
+
+      SettingsSwitchCard(
+        icon = if (isCallSpeakerDefault) Icons.AutoMirrored.Rounded.VolumeUp else Icons.Rounded.Hearing,
+        iconTint = if (isCallSpeakerDefault) ReceiveBlueGlow else SignalGreenGlow,
+        title = stringResource(R.string.settings_call_earpiece_title),
+        subtitle = stringResource(R.string.settings_call_earpiece_desc),
+        checked = !isCallSpeakerDefault,
+        onCheckedChange = { onToggleCallSpeakerDefault() },
+        switchTestTag = "settings_call_earpiece_switch",
+      )
+
+      Spacer(modifier = Modifier.height(2.dp))
+
+      Text(
+        text = stringResource(R.string.settings_section_background),
+        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+        color = ReceiveBlueGlow,
+      )
+
+      SettingsSwitchCard(
+        icon = Icons.Rounded.PhoneInTalk,
+        iconTint = if (isBackgroundEnabled) SignalGreenGlow else TextSecondary,
+        title = stringResource(R.string.bg_mode_title),
+        subtitle = stringResource(R.string.bg_mode_desc),
+        checked = isBackgroundEnabled,
+        onCheckedChange = onToggleBackground,
+        switchTestTag = "background_mode_switch",
+      )
 
       if (!hasNotificationPermission) {
         Button(
@@ -555,6 +709,77 @@ fun BackgroundSettingsSheet(
           }
         }
       }
+    }
+  }
+}
+
+@Composable
+private fun SettingsSwitchCard(
+  icon: androidx.compose.ui.graphics.vector.ImageVector,
+  iconTint: Color,
+  title: String,
+  subtitle: String,
+  checked: Boolean,
+  onCheckedChange: (Boolean) -> Unit,
+  switchTestTag: String,
+  activeAccent: Color = SignalGreen,
+) {
+  Surface(
+    shape = RoundedCornerShape(16.dp),
+    color = CarbonHigh.copy(alpha = 0.72f),
+    border = BorderStroke(
+      1.dp,
+      if (checked) activeAccent.copy(alpha = 0.5f) else BevelLine,
+    ),
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 14.dp, vertical = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+      Row(
+        modifier = Modifier.weight(1f),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Box(
+          modifier = Modifier
+            .size(34.dp)
+            .background(iconTint.copy(alpha = 0.14f), CircleShape),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = iconTint,
+            modifier = Modifier.size(18.dp),
+          )
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+          Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+            color = TextPrimary,
+          )
+          Text(
+            text = subtitle,
+            style = MaterialTheme.typography.labelSmall,
+            color = TextSecondary,
+          )
+        }
+      }
+      Spacer(modifier = Modifier.width(8.dp))
+      Switch(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        modifier = Modifier.testTag(switchTestTag),
+        colors = SwitchDefaults.colors(
+          checkedThumbColor = CarbonBg,
+          checkedTrackColor = activeAccent,
+        ),
+      )
     }
   }
 }

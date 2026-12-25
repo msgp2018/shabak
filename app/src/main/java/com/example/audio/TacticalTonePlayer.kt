@@ -49,6 +49,10 @@ class TacticalTonePlayer(context: Context) {
   private val errorAlarmPcm = buildDisconnectAlarm()
   private val busyAlarmPcm = buildChannelBusyTone()
   private val confirmPcm = buildConfirmChime()
+  private val incomingCallRingPcm = buildIncomingCallRingtone()
+  @Volatile private var callAlertActive = false
+  @Volatile private var callRingtoneAllowed = false
+  private var callRingThread: Thread? = null
 
   private val vibrator: Vibrator? = run {
     try {
@@ -93,6 +97,97 @@ class TacticalTonePlayer(context: Context) {
 
   fun playConfirm() {
     enqueueCue(confirmPcm, isAlarm = false, fallbackTone = ToneGenerator.TONE_PROP_ACK, fallbackMs = 110)
+  }
+
+  fun startIncomingCallAlert(vibrate: Boolean, playRingtone: Boolean) {
+    stopIncomingCallAlert()
+    if (released) return
+    callAlertActive = true
+    callRingtoneAllowed = playRingtone && !alarmMuted
+
+    if (vibrate) {
+      startRepeatingCallVibration()
+    }
+
+    if (callRingtoneAllowed) {
+      val ringThread = Thread({
+        while (callAlertActive && callRingtoneAllowed && !released) {
+          val seq = playSeq.incrementAndGet()
+          try {
+            playPcmBlocking(incomingCallRingPcm, isAlarm = false, seq = seq)
+          } catch (_: Exception) {
+          }
+          var waited = 0L
+          while (waited < 1_450L && callAlertActive && callRingtoneAllowed && !released) {
+            try {
+              Thread.sleep(80L)
+            } catch (_: InterruptedException) {
+              return@Thread
+            }
+            waited += 80L
+          }
+        }
+      }, "PTT-CallRing").apply {
+        isDaemon = true
+        start()
+      }
+      callRingThread = ringThread
+    }
+  }
+
+  fun silenceIncomingCallRingtone() {
+    callRingtoneAllowed = false
+    playSeq.incrementAndGet()
+    try {
+      callRingThread?.interrupt()
+    } catch (_: Exception) {
+    }
+    callRingThread = null
+  }
+
+  fun stopIncomingCallAlert() {
+    callAlertActive = false
+    callRingtoneAllowed = false
+    try {
+      callRingThread?.interrupt()
+    } catch (_: Exception) {
+    }
+    callRingThread = null
+    try {
+      vibrator?.cancel()
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun startRepeatingCallVibration() {
+    val v = vibrator ?: return
+    if (released || !v.hasVibrator()) return
+    val timings = longArrayOf(0L, 650L, 420L, 650L, 1200L)
+    val amplitudes = intArrayOf(0, 255, 0, 255, 0)
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val effect = if (v.hasAmplitudeControl()) {
+          VibrationEffect.createWaveform(timings, amplitudes, 0)
+        } else {
+          VibrationEffect.createWaveform(timings, 0)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          v.vibrate(effect, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_RINGTONE))
+        } else {
+          val attrs = AudioAttributes.Builder()
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+            .build()
+          @Suppress("DEPRECATION")
+          v.vibrate(effect, attrs)
+        }
+      } else {
+        @Suppress("DEPRECATION")
+        v.vibrate(timings, 0)
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "Repeating call vibration failed", e)
+    }
   }
 
   private fun enqueueCue(
@@ -390,6 +485,23 @@ class TacticalTonePlayer(context: Context) {
     )
   }
 
+  // Distinct melodic incoming direct-call ringtone
+  private fun buildIncomingCallRingtone(): ShortArray {
+    return concat(
+      listOf(
+        toneSegment(freqHz = 880.0, durationMs = 180, gain = 0.85),
+        silenceSegment(40),
+        toneSegment(freqHz = 1174.7, durationMs = 180, gain = 0.90),
+        silenceSegment(40),
+        toneSegment(freqHz = 1318.5, durationMs = 240, gain = 0.92, bellDecay = true),
+        silenceSegment(120),
+        toneSegment(freqHz = 1174.7, durationMs = 160, gain = 0.86),
+        silenceSegment(40),
+        toneSegment(freqHz = 1568.0, durationMs = 280, gain = 0.92, bellDecay = true),
+      )
+    )
+  }
+
   private fun toneSegment(
     freqHz: Double,
     durationMs: Int,
@@ -454,6 +566,7 @@ class TacticalTonePlayer(context: Context) {
 
   fun release() {
     released = true
+    stopIncomingCallAlert()
     playSeq.incrementAndGet()
     executor.shutdownNow()
   }

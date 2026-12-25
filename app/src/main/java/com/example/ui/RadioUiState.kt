@@ -61,6 +61,10 @@ data class RadioUiState(
   val rxAudioLevel: Float = 0f,
   val isSpeakerMuted: Boolean = false,
   val isAlarmMuted: Boolean = false,
+  val isCallSilent: Boolean = false,
+  val isCallVibrateEnabled: Boolean = true,
+  val isCallSpeakerEnabled: Boolean = false,
+  val isCallHandsFreeEnabled: Boolean = true,
   val micPermissionMissing: Boolean = false,
   val radioErrorBanner: String? = null,
 

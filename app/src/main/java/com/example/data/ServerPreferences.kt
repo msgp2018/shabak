@@ -57,6 +57,30 @@ class ServerPreferences(context: Context) {
     prefs.edit().putString(KEY_FALLBACK_SERVER_URL, url.trim()).apply()
   }
 
+  fun isCallSilent(): Boolean {
+    return prefs.getBoolean(KEY_CALL_SILENT, false)
+  }
+
+  fun setCallSilent(silent: Boolean) {
+    prefs.edit().putBoolean(KEY_CALL_SILENT, silent).apply()
+  }
+
+  fun isCallVibrateEnabled(): Boolean {
+    return prefs.getBoolean(KEY_CALL_VIBRATE, true)
+  }
+
+  fun setCallVibrateEnabled(enabled: Boolean) {
+    prefs.edit().putBoolean(KEY_CALL_VIBRATE, enabled).apply()
+  }
+
+  fun isCallSpeakerDefault(): Boolean {
+    return prefs.getBoolean(KEY_CALL_SPEAKER_DEFAULT, false)
+  }
+
+  fun setCallSpeakerDefault(speaker: Boolean) {
+    prefs.edit().putBoolean(KEY_CALL_SPEAKER_DEFAULT, speaker).apply()
+  }
+
   companion object {
     private const val PREFS_NAME = "tactical_ptt_prefs"
     private const val KEY_SERVER_URL = "ws_server_url"
@@ -64,6 +88,9 @@ class ServerPreferences(context: Context) {
     private const val KEY_DEVICE_ID = "device_session_id"
     private const val KEY_ALARM_MUTED = "alarm_sounds_muted"
     private const val KEY_BACKGROUND_ENABLED = "keep_alive_background_enabled"
+    private const val KEY_CALL_SILENT = "call_ring_silent"
+    private const val KEY_CALL_VIBRATE = "call_ring_vibrate"
+    private const val KEY_CALL_SPEAKER_DEFAULT = "call_speaker_default"
     private const val LEGACY_PLACEHOLDER_URL = "wss://tactical-ptt-server.onrender.com"
 
     // Live Render.com WebSocket server URL
